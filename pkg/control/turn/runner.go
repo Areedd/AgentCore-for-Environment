@@ -352,6 +352,9 @@ func (e *execution) loop() Result {
 		if cause := context.Cause(e.ctx.StdCtx()); cause != nil {
 			return e.abort(cause)
 		}
+		if response.FinishReason == "content_filter" && len(message.ToolCalls) > 0 {
+			return e.abort(ErrRefusal)
+		}
 		if len(message.ToolCalls) == 0 {
 			var reason error
 			switch response.FinishReason {
@@ -376,10 +379,17 @@ func (e *execution) loop() Result {
 				mixedTerminal = true
 			}
 		}
-		if mixedTerminal {
+		var batchErr error
+		switch {
+		case response.FinishReason == "length":
+			batchErr = fmt.Errorf("tool calls were not executed: output reached the %d-token limit; retry with shorter arguments", request.MaxOutputTokens)
+		case mixedTerminal:
+			batchErr = errors.New("batch not executed: call finish or fail alone")
+		}
+		if batchErr != nil {
 			for i := range e.slots {
 				e.slots[i].messageID = newID()
-				e.fail(&e.slots[i], errors.New("batch not executed: call finish or fail alone"))
+				e.fail(&e.slots[i], batchErr)
 			}
 		} else {
 			if err := e.act(input.EstimatedInputTokens, nil); err != nil {

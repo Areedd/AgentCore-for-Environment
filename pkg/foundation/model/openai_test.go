@@ -96,6 +96,37 @@ func TestDisconnectRetainsReportedUsage(t *testing.T) {
 		t.Fatal(response, err)
 	}
 }
+
+func TestMalformedHistoricalArgumentsCanBeReplayed(t *testing.T) {
+	const partial = `{"message":"unfinished`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req wireRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		want := []string{"{}", `{"x":1}`, `{"x":2}`}
+		for i, args := range want {
+			call := req.Messages[0].ToolCalls[i]
+			if call.Function.Arguments != args || req.Messages[i+1].ToolCallID != call.ID {
+				http.Error(w, "invalid historical tool call", http.StatusBadRequest)
+				return
+			}
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	p, _ := NewOpenAI(OpenAIOptions{BaseURL: server.URL, Model: "m"})
+	messages := []kernel.Message{
+		{Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "a", Name: "core.finish", Arguments: partial}, {ID: "b", Name: "db.read", Arguments: `{"x":1,}`}, {ID: "c", Name: "db.read", Arguments: "\u00a0" + `{"x":2}`}}},
+		{Role: kernel.RoleTool, ToolCallID: "a", Content: "invalid tool arguments: unexpected EOF"},
+		{Role: kernel.RoleTool, ToolCallID: "b", Content: "ok"},
+		{Role: kernel.RoleTool, ToolCallID: "c", Content: "ok"},
+	}
+	if _, err := p.StreamChat(modelScope(t), ChatRequest{Messages: messages}, nil); err != nil || messages[0].ToolCalls[0].Arguments != partial {
+		t.Fatal("could not replay intact historical records", err)
+	}
+}
 func TestCancelledSemaphoreWaiterNeverSends(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var requests atomic.Int64

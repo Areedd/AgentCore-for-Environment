@@ -613,12 +613,8 @@ func (a *actor) acceptCommit(result CommitResult) {
 		frame := gateway.Frame{Kind: "completed", Content: a.final.FinalText, Reason: outcomeReason(a.final.Err), AsyncPending: a.r.async.Pending()}
 		if a.final.State == turn.Aborted {
 			frame.Kind = "interrupted"
-			frame.Content = a.final.FinalText
-			if frame.Content == "" {
-				frame.Content = "Interrupted history saved."
-				if errors.Is(a.final.Err, kernel.ErrBudgetExceeded) {
-					frame.Content = a.final.Err.Error()
-				}
+			if frame.Content == "" && a.final.Err != nil {
+				frame.Content = a.final.Err.Error()
 			}
 		}
 		a.publishFrame(frame)

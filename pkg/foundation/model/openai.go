@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Areedd/AgentCore-for-Environment/internal/schemautil"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
 	"golang.org/x/sync/semaphore"
 )
@@ -78,6 +79,20 @@ type wireCall struct {
 	Type     string   `json:"type"`
 	Function function `json:"function"`
 }
+
+// 回放历史只发送合法的参数对象。无法修复时保留调用身份和配对回包，原始参数仍在历史中。
+func replayArguments(raw string) string {
+	args := strings.TrimSpace(raw)
+	if strings.HasPrefix(args, "{") && json.Valid([]byte(args)) {
+		return args
+	}
+	args = schemautil.RepairArguments(raw)
+	if strings.HasPrefix(args, "{") && json.Valid([]byte(args)) {
+		return args
+	}
+	return "{}"
+}
+
 type wireMessage struct {
 	Role       kernel.Role `json:"role"`
 	Content    string      `json:"content"`
@@ -163,7 +178,7 @@ func (p *openAI) StreamChat(scope *kernel.RunContext, req ChatRequest, onDelta f
 			wm.Name = providerName(wm.Name)
 		}
 		for _, c := range m.ToolCalls {
-			wm.ToolCalls = append(wm.ToolCalls, wireCall{ID: c.ID, Type: "function", Function: function{Name: providerName(c.Name), Arguments: c.Arguments}})
+			wm.ToolCalls = append(wm.ToolCalls, wireCall{ID: c.ID, Type: "function", Function: function{Name: providerName(c.Name), Arguments: replayArguments(c.Arguments)}})
 		}
 		w.Messages = append(w.Messages, wm)
 	}

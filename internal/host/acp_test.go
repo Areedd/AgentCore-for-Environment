@@ -291,8 +291,8 @@ func TestACPModelStopReasons(t *testing.T) {
 			acpPrompt(t, p, "p", id, "hi")
 			m, _ := p.UntilID(t, "p")
 			if reason == "failure" {
-				if m.Error == nil {
-					t.Fatal("model failure reported as success")
+				if m.Error == nil || m.Error.Message != "synthetic failure" {
+					t.Fatalf("missing provider error: %+v", m.Error)
 				}
 				return
 			}

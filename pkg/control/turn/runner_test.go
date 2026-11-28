@@ -91,6 +91,47 @@ func TestExplicitFailureDiscardsStagedWrites(t *testing.T) {
 	}
 }
 
+func TestTruncatedToolBatchRetriesWithoutDispatch(t *testing.T) {
+	var steps int
+	f := ct.New(t, ct.Model(func(_ *kernel.RunContext, req model.ChatRequest) (*model.ChatResponse, error) {
+		steps++
+		if steps == 1 {
+			res := ct.Reply("", ct.Call("one", "env.run", "{}"), ct.Call("two", "env.run", `{"x":"partial`))
+			res.FinishReason = "length"
+			return res, nil
+		}
+		obs := ct.Observations(req.Messages)
+		if len(obs) != 2 || !strings.Contains(obs[0].Content, "retry with shorter arguments") || !strings.Contains(obs[1].Content, "retry with shorter arguments") {
+			t.Fatal(obs)
+		}
+		return ct.Finish("done"), nil
+	}))
+	f.Environment(t, []string{"run"}, func(context.Context, kernel.ToolCallRequest) (toolrouter.CallResult, error) {
+		t.Error("truncated batch dispatched")
+		return ct.Output("unexpected"), nil
+	})
+	if result := f.Run(t, f.Runner(t), f.Scope(1, 2)); result.Err != nil || result.FinalText != "done" {
+		t.Fatal(result)
+	}
+}
+
+func TestFilteredToolCallIsNeverDispatched(t *testing.T) {
+	f := ct.New(t, ct.Model(func(*kernel.RunContext, model.ChatRequest) (*model.ChatResponse, error) {
+		resp := ct.Reply("", ct.Call("filtered", "env.run", "{}"))
+		resp.FinishReason = "content_filter"
+		return resp, nil
+	}))
+	f.Environment(t, []string{"run"}, func(context.Context, kernel.ToolCallRequest) (toolrouter.CallResult, error) {
+		t.Error("filtered tool call dispatched")
+		return ct.Output("unexpected"), nil
+	})
+	result := f.Run(t, f.Runner(t), f.Scope(1, 1))
+	obs := ct.Observations(result.Transcript)
+	if !errors.Is(result.Err, turn.ErrRefusal) || len(obs) != 1 || obs[0].ToolCallID != "filtered" {
+		t.Fatal(result)
+	}
+}
+
 func TestConcurrentToolsPreserveOrderAndMaxSteps(t *testing.T) {
 	f := ct.New(t, ct.Model(func(*kernel.RunContext, model.ChatRequest) (*model.ChatResponse, error) {
 		return ct.Reply("", ct.Call("a", "env.run", "{}"), ct.Call("b", "env.run", "{}"), ct.Call("c", "env.run", "{}")), nil

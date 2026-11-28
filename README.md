@@ -134,6 +134,8 @@ go run ./cmd/agent --demo --env-file '' --session demo
 
 > 回答正文实时写入 `stdout`；状态提示、进度通知、审批请求与错误信息写入 `stderr`。默认数据保存在 `data/sessions.db` 与 `data/results/`，可通过 `--data-dir` 指定。
 
+模型请求失败时，CLI 显示 `[failed]` 和原因。最终文本因输出上限截断时显示 `[budget]`，供应商拒答时显示 `[refused]`。在批处理模式下，这些情况会以非零状态退出。
+
 #### 管道与批处理模式
 
 非终端 `stdin` 默认将整段输入作为一条完整消息（保留换行和前导 `/`），读到 EOF 后等待回答落盘完成再退出（遇到待审批任务会报错退出，不自动批准）：
@@ -187,7 +189,7 @@ go run ./cmd/agent --tools demo.echo --max-steps 2 --max-output-tokens 128 --max
 | `--base-url` | `https://www.dmxapi.cn/v1` | 模型接口 Base URL（可用 `AGENT_BASE_URL` 覆盖） |
 | `--thinking` | `disabled` | 思考模式字段：`enabled`、`disabled` 或 `''`（省略该字段） |
 | `--tools` | 空（全部开放） | 逗号分隔的允许工具列表；`none` 仅保留 `core.finish/fail/notify` |
-| `--max-output-tokens` | `512` | 单次模型请求的最大输出 Token |
+| `--max-output-tokens` | `512` | 单次模型输出上限，包含 `core.finish` 的回答参数。供应商报告工具调用被输出上限截断时，Core 跳过该批调用，并提示模型在剩余步骤内缩短参数重试 |
 | `--max-steps` | `8` | 单 Turn 最大推理步数 |
 | `--max-tokens` | `0`（不限） | 单 Turn 累计输入与输出 Token 的可选上限；审批续跑沿用该轮预算 |
 | `--session-max-tokens` | `0`（不限） | 整个会话累计 Token 的可选上限 |

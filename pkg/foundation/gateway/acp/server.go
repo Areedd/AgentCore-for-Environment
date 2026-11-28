@@ -441,7 +441,7 @@ func (s *server) frame(f gateway.Frame) error {
 			reason = "cancelled"
 		}
 		switch reason {
-		case "agent_failed":
+		case "agent_failed", "error", "response_save_failed":
 			return s.fail(id, -32603, f.Content)
 		case "max_steps":
 			reason = "max_turn_requests"

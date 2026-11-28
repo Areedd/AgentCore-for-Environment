@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	ct "github.com/Areedd/AgentCore-for-Environment/internal/testutil/controltest"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/model"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
 )
@@ -133,6 +135,28 @@ func TestCLIApprovalNumberingRejectsStaleAndRejectsNextCall(t *testing.T) {
 	c.quit(t)
 }
 
+func TestCLIModelErrorDisplaysCauseAndAcceptsNextTurn(t *testing.T) {
+	opts := DefaultOptions()
+	opts.DataDir = t.TempDir()
+	calls := 0
+	h := openHost(t, opts, Dependencies{Model: ct.Model(func(*kernel.RunContext, model.ChatRequest) (*model.ChatResponse, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("model HTTP status 400")
+		}
+		return ct.Finish("recovered"), nil
+	})})
+	c := startCLI(t, h)
+	c.send(t, "review")
+	c.status.wait(t, "[failed] model HTTP status 400. History saved.", 1)
+	c.send(t, "continue")
+	c.status.wait(t, "[completed]", 1)
+	if strings.Contains(c.status.String(), "[interrupted]") || c.out.String() != "recovered\n" {
+		t.Fatal(c.status.String(), c.out.String())
+	}
+	c.quit(t)
+}
+
 func TestCLIInterruptPersistsHistory(t *testing.T) {
 	opts := DefaultOptions()
 	opts.Demo = true
@@ -234,6 +258,25 @@ func TestCLIBatchApprovalFailsWithoutHanging(t *testing.T) {
 	}
 	if !strings.Contains(status.String(), "demo.confirm") {
 		t.Fatal("approval details not shown")
+	}
+}
+
+func TestCLIBatchReportsIncompleteModelText(t *testing.T) {
+	for reason, label := range map[string]string{"length": "[budget]", "content_filter": "[refused]"} {
+		t.Run(reason, func(t *testing.T) {
+			opts := DefaultOptions()
+			opts.DataDir = t.TempDir()
+			h := openHost(t, opts, Dependencies{Model: ct.Model(func(*kernel.RunContext, model.ChatRequest) (*model.ChatResponse, error) {
+				return &model.ChatResponse{Message: kernel.Message{Content: "partial"}, FinishReason: reason}, nil
+			})})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var out, status bytes.Buffer
+			err := gateway.RunCLI(ctx, gateway.CLIOptions{SessionID: "s", Input: io.NopCloser(strings.NewReader("hi")), Output: &out, Status: &status, Submitter: h.app.Manager, Stream: h.app.Stream, History: h.app.Store})
+			if !errors.Is(err, gateway.ErrTurnStopped) || !strings.Contains(status.String(), label) || out.String() != "partial\n" {
+				t.Fatal(err, status.String(), out.String())
+			}
+		})
 	}
 }
 

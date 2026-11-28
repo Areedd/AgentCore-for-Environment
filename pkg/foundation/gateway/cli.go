@@ -304,8 +304,21 @@ func (c *cli) frame(f Frame) error {
 		c.busy = !c.opts.Interactive && f.AsyncPending > 0
 		c.failed = false
 		clear(c.approvals)
+		switch f.Reason {
+		case "max_tokens":
+			c.status("[budget] Model output token limit reached. History saved.\n")
+		case "refusal":
+			c.status("[refused] Model refused the request. History saved.\n")
+		default:
+			if c.opts.Interactive {
+				c.status("[completed]\n")
+			}
+		}
+		if !c.opts.Interactive && (f.Reason == "max_tokens" || f.Reason == "refusal") {
+			return ErrTurnStopped
+		}
 		if c.opts.Interactive {
-			c.status("[completed]\n> ")
+			c.status("> ")
 		}
 	case "approval_required":
 		c.endLine()
@@ -330,8 +343,12 @@ func (c *cli) frame(f Frame) error {
 			c.status("[budget] %s. History saved.\n", f.Content)
 		case "agent_failed", "response_save_failed":
 			c.status("[failed] %s\n", f.Content)
-		default:
+		case "cancelled":
 			c.status("[interrupted] History saved.\n")
+		case "refusal":
+			c.status("[refused] %s. History saved.\n", f.Content)
+		default:
+			c.status("[failed] %s. History saved.\n", f.Content)
 		}
 		if !c.opts.Interactive {
 			return ErrTurnStopped
