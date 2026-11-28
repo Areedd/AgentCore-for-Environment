@@ -325,7 +325,7 @@ func (c *cli) frame(f Frame) error {
 		c.endLine()
 		c.busy = false
 		clear(c.approvals)
-		if f.Reason == "agent_failed" {
+		if f.Reason == "agent_failed" || f.Reason == "tool_save_failed" {
 			c.status("[failed] %s\n", f.Content)
 		} else {
 			c.status("[interrupted] History retained in memory.\n")

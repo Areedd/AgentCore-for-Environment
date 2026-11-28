@@ -39,6 +39,9 @@ type StateView interface {
 }
 
 type CommitBatch struct {
+	// 与正式事件原子交接。清除指定轮次的进度和已进入历史的后台结果。
+	FinalizeToolTurns     []uint64
+	DeliveredAsync        []string
 	SessionID             string
 	ExpectedSeq           int64
 	ExpectedStateRevision int64
@@ -56,6 +59,8 @@ type CommitReceipt struct {
 // 不可变结果对象在其引用进入历史前单独保存，不属于这个可变状态事务。
 type SessionStore interface {
 	EventReader
+	ToolProgressWriter
+	ReadToolProgress(context.Context, string) ([]ToolProgress, error)
 	OpenState(ctx context.Context, scope kernel.ScopeMetadata) (StateView, error)
 	Commit(ctx context.Context, batch CommitBatch) (CommitReceipt, error)
 }

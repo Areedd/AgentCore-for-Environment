@@ -85,6 +85,7 @@ type execution struct {
 	retiring bool
 }
 type bootResult struct {
+	queued   []kernel.Message
 	events   []storage.Event
 	revision int64
 	err      error
@@ -126,6 +127,9 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 		return kernel.ErrInvalidScope
 	}
 	a := &actor{r: r, ctx: ctx, boot: make(chan bootResult, 1), booting: true}
+	if err := turn.BindToolRecorder(ctx, r.deps.Store, r.opts.CommitTimeout); err != nil {
+		return err
+	}
 	r.async = turn.NewAsyncQueue(ctx, r.opts.InternalCapacity)
 	defer func() { r.async.Stop(); r.async.Wait() }()
 	a.bootstrap()
@@ -138,6 +142,7 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 	controls := r.deps.Inbox.ControlCh()
 	inputs := r.deps.Inbox.InputCh()
 	cancelled := ctx.StdCtx().Done()
+	asyncStopped := r.async.Stopped()
 	for {
 		// 即使下一轮输入已经入队，也先处理控制事件。
 		select {
@@ -156,7 +161,7 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 		if a.closing && !a.booting && a.active == nil && a.waiting != nil {
 			a.retainWaitingInput()
 		}
-		if a.closing && !a.booting && a.active == nil && !a.saving {
+		if a.closing && asyncStopped == nil && !a.booting && a.active == nil && !a.saving {
 			if a.batch != nil {
 				return errors.Join(a.err, a.saveErr)
 			}
@@ -196,6 +201,8 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 			input = inputs
 		}
 		select {
+		case <-asyncStopped:
+			asyncStopped = nil
 		case stop := <-r.stop:
 			a.beginShutdown(stop)
 		case event, ok := <-controls:
@@ -232,6 +239,7 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 				return err
 			}
 			a.stateRevision = b.revision
+			r.async.RestoreReady(b.queued)
 			for _, e := range b.events {
 				if e.TurnID > a.generation {
 					a.generation = e.TurnID
@@ -289,6 +297,8 @@ func outcomeReason(err error) string {
 		return "refusal"
 	case errors.Is(err, turn.ErrAgentFailed):
 		return "agent_failed"
+	case errors.Is(err, storage.ErrToolSave):
+		return "tool_save_failed"
 	case errors.Is(err, kernel.ErrUserInterrupt), errors.Is(err, context.Canceled), errors.Is(err, kernel.ErrShutdown):
 		return "cancelled"
 	default:
@@ -309,6 +319,7 @@ func (a *actor) bootstrap() {
 			if err == nil {
 				b.revision = view.BaseRevision()
 				view.Close()
+				b.events, b.queued, b.err = recoverProgress(ctx, a.r.deps.Store, a.ctx.Metadata(), b.events, b.revision)
 			}
 		}
 		a.boot <- b
@@ -526,6 +537,15 @@ func (a *actor) accept(event InternalEvent) {
 	}
 	if result.State != turn.Completed {
 		a.r.async.CancelTurn(result.TurnID)
+		if errors.Is(result.Err, storage.ErrToolSave) {
+			// 工具可能已有外部副作用。重试只提交封存的历史，不重新执行模型或工具。
+			snapshot := a.r.deps.History.Snapshot()
+			a.batch = &storage.CommitBatch{SessionID: a.r.opts.SessionID, ExpectedSeq: snapshot.PersistedSeq, ExpectedStateRevision: a.stateRevision, Events: snapshot.PendingEvents}
+			a.final = result
+			a.saveErr = result.Err
+			a.publish("commit_failed", result.Err.Error(), nil)
+			return
+		}
 		content := "history retained in memory"
 		if errors.Is(result.Err, turn.ErrAgentFailed) {
 			content = result.FinalText
@@ -561,6 +581,7 @@ func (a *actor) startCommit() {
 			}
 			a.r.commits <- result
 		}()
+		finalizeProgress(&batch)
 		result.Receipt, result.Err = a.r.deps.Store.Commit(ctx, batch)
 	}()
 }
@@ -591,7 +612,12 @@ func (a *actor) acceptCommit(result CommitResult) {
 	a.batch = nil
 	a.saveErr = nil
 	if a.final != nil {
-		a.publishFrame(gateway.Frame{Kind: "completed", Content: a.final.FinalText, Reason: outcomeReason(a.final.Err), AsyncPending: a.r.async.Pending()})
+		frame := gateway.Frame{Kind: "completed", Content: a.final.FinalText, Reason: outcomeReason(a.final.Err), AsyncPending: a.r.async.Pending()}
+		if a.final.State == turn.Aborted {
+			frame.Kind = "interrupted"
+			frame.Content = "Tool completion save failed; the interrupted history has now been saved."
+		}
+		a.publishFrame(frame)
 		a.final = nil
 	} else {
 		a.publish("history_saved", "", nil)

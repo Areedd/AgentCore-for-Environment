@@ -190,7 +190,9 @@ func (r *runner) Resume(ctx *kernel.RunContext, req ResumeRequest) (result Resul
 		return e.abort(err)
 	}
 	e.asyncOffered = e.async != nil
-	e.act(0, &req.Decision)
+	if err := e.act(0, &req.Decision); err != nil {
+		return e.abort(err)
+	}
 	if cause := context.Cause(ctx.StdCtx()); cause != nil {
 		return e.abort(cause)
 	}

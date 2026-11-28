@@ -57,6 +57,19 @@ func TestAsyncCompletionWaitsForCommitRetry(t *testing.T) {
 	h.frame(t, "commit_failed")
 	close(release)
 	ct.Receive(t, h.runner.async.Wake())
+	progress, err := f.Store.ReadToolProgress(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved int
+	for _, p := range progress {
+		if p.Position == storage.QueuedToolPosition && p.Message.Name == kernel.AsyncResultName {
+			saved++
+		}
+	}
+	if saved != 1 {
+		t.Fatal("completion not durable while final commit is blocked")
+	}
 	if modelCalls.Load() != 2 || h.runner.async.Pending() != 1 {
 		t.Fatal("commit barrier did not retain completion")
 	}
@@ -67,6 +80,9 @@ func TestAsyncCompletionWaitsForCommitRetry(t *testing.T) {
 	}
 	if end := h.frame(t, "completed"); end.Content != "handled failure" || end.TurnID != 2 || toolCalls.Load() != 1 {
 		t.Fatal(end)
+	}
+	if rows, err := f.Store.ReadToolProgress(context.Background(), "s"); err != nil || len(rows) != 0 {
+		t.Fatalf("already delivered result remains pending: %v %v", rows, err)
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/Areedd/AgentCore-for-Environment/internal/copyutil"
@@ -27,11 +26,14 @@ type toolSlot struct {
 	pending     *storage.PendingCall
 	delegate    *storage.PendingDelegation
 	started     bool
+	launch      chan bool
+	recordErr   error
 }
 
-func (e *execution) act(inputTokens int64, decision *kernel.ApprovalDecision) {
+func (e *execution) act(inputTokens int64, decision *kernel.ApprovalDecision) error {
 	invocation := toolrouter.Invocation{Scope: e.ctx, State: e.state, History: e.history, LocalMessages: e.buffer.Snapshot(), WritableTools: e.grants, Environments: envs(e.tools), Status: toolrouter.RuntimeStatus{Trace: e.ctx.TraceContext(), Scope: e.ctx.Metadata(), Budget: e.ctx.Budget.Snapshot(), Step: int(e.steps), InputTokens: inputTokens, ContextWindow: e.r.deps.ContextWindow, PendingMutations: len(e.buffer.PendingMutations()), AsOf: time.Now()}}
-	var wg sync.WaitGroup
+	finished := make(chan *toolSlot, len(e.slots))
+	count := 0
 	for i := range e.slots {
 		s := &e.slots[i]
 		if s.observation != nil {
@@ -53,13 +55,33 @@ func (e *execution) act(inputTokens int64, decision *kernel.ApprovalDecision) {
 				continue
 			}
 		}
-		wg.Add(1)
-		go func() { defer wg.Done(); e.execute(s, invocation, decision) }()
+		count++
+		go func() { e.execute(s, invocation, decision); finished <- s }()
 	}
-	wg.Wait()
+	var saveErr error
+	for range count {
+		s := <-finished
+		if s.recordErr != nil {
+			saveErr = errors.Join(saveErr, s.recordErr)
+		}
+		err := e.saveObservation(invocation.LocalMessages, s)
+		if s.launch != nil {
+			s.launch <- err == nil
+			if err != nil {
+				e.fail(s, err)
+			}
+		}
+		if err != nil {
+			saveErr = errors.Join(saveErr, err)
+		}
+	}
+	return saveErr
 }
 
 func (e *execution) fail(s *toolSlot, err error) {
+	if errors.Is(err, storage.ErrToolSave) {
+		s.recordErr = err
+	}
 	o := e.r.deps.Output.NormalizeError(s.call.ID, err)
 	s.observation = &o
 	s.mutations = nil
@@ -208,11 +230,13 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 	s.started = true
 	e.publishTool(*s, "in_progress")
 	if s.call.Name == asyncTool {
-		id, err := e.async.start(ctx, e.router, e.r.deps.Output, req, e.r.deps.ToolTimeout)
+		launch := make(chan bool, 1)
+		id, err := e.async.start(ctx, e.router, e.r.deps.Output, req, e.r.deps.ToolTimeout, e.r.deps.Stream, launch)
 		if err != nil {
 			e.fail(s, err)
 			return
 		}
+		s.launch = launch
 		s.observation = &kernel.ToolObservation{CallID: req.CallID, Content: fmt.Sprintf(`{"task_id":%q,"status":"accepted"}`, id)}
 		return
 	}
@@ -312,6 +336,7 @@ func (e *execution) afterStep() *Result {
 func (e *execution) observe() error {
 	e.publish("state", string(Observing))
 	before := len(e.buffer.PendingMutations())
+	var corrected []*toolSlot
 	var batches []kernel.IndexedMutations
 	for i := range e.slots {
 		s := &e.slots[i]
@@ -324,6 +349,7 @@ func (e *execution) observe() error {
 		view, err := e.state.WithMutations(s.mutations)
 		if err != nil {
 			e.fail(s, err)
+			corrected = append(corrected, s)
 			continue
 		}
 		view.Close()
@@ -337,6 +363,7 @@ func (e *execution) observe() error {
 		for i := range e.slots {
 			if e.slots[i].call.ID == r.CallID {
 				e.fail(&e.slots[i], errors.New(r.Reason))
+				corrected = append(corrected, &e.slots[i])
 			}
 		}
 	}
@@ -349,6 +376,15 @@ func (e *execution) observe() error {
 		e.state = view
 		e.owned = append(e.owned, view)
 	}
+	if len(corrected) > 0 {
+		prefix := e.buffer.Snapshot()
+		for _, s := range corrected {
+			if err := e.saveObservation(prefix, s); err != nil {
+				return err
+			}
+		}
+	}
+	e.savedPrefix += len(e.slots)
 	for _, s := range e.slots {
 		e.buffer.Append(toolMessage(s))
 		status := "completed"

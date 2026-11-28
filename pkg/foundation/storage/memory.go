@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ type memorySession struct {
 type MemoryStore struct {
 	mu          sync.RWMutex
 	sessions    map[string]memorySession
+	progress    map[string][]ToolProgress
 	checkpoints map[kernel.CheckpointRef]Checkpoint
 	defs        *settingsDef
 }
@@ -27,7 +29,7 @@ func NewMemoryStore(opts StoreOptions) (*MemoryStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MemoryStore{sessions: map[string]memorySession{}, checkpoints: map[kernel.CheckpointRef]Checkpoint{}, defs: d}, nil
+	return &MemoryStore{sessions: map[string]memorySession{}, progress: map[string][]ToolProgress{}, checkpoints: map[kernel.CheckpointRef]Checkpoint{}, defs: d}, nil
 }
 func (s *MemoryStore) get(id string) memorySession {
 	v, ok := s.sessions[id]
@@ -98,6 +100,12 @@ func (s *MemoryStore) commit(ctx context.Context, b CommitBatch, historyOnly boo
 		return CommitReceipt{}, err
 	}
 	s.sessions[b.SessionID] = memorySession{state: state, events: append(copyutil.Clone(old.events), events...)}
+	s.progress[b.SessionID] = slices.DeleteFunc(s.progress[b.SessionID], func(p ToolProgress) bool {
+		if p.Position == QueuedToolPosition {
+			return slices.Contains(b.DeliveredAsync, p.Message.ID)
+		}
+		return slices.Contains(b.FinalizeToolTurns, p.TurnID)
+	})
 	return CommitReceipt{Events: copyutil.Clone(events), StateRevision: state.Revision}, nil
 }
 func (s *MemoryStore) Append(ctx context.Context, id string, seq int64, events []PendingEvent) ([]Event, error) {

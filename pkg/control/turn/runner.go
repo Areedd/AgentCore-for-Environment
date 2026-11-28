@@ -59,6 +59,8 @@ func notice(text string) kernel.Message {
 }
 
 type execution struct {
+	recorder     *toolRecorder
+	savedPrefix  int
 	r            *runner
 	ctx          *kernel.RunContext
 	buffer       ephemeral.TurnBuffer
@@ -101,6 +103,7 @@ func (r *runner) execution(ctx *kernel.RunContext, state storage.StateView, hist
 			return nil, errors.New("invalid scoped context processor")
 		}
 	}
+	e.recorder = recorder(ctx)
 	if e.buffer == nil {
 		return nil, errors.New("nil turn buffer")
 	}
@@ -377,12 +380,18 @@ func (e *execution) loop() Result {
 			}
 		}
 		if mixedTerminal {
+			prefix := e.buffer.Snapshot()
 			for i := range e.slots {
 				e.slots[i].messageID = newID()
 				e.fail(&e.slots[i], errors.New("batch not executed: call finish or fail alone"))
+				if err := e.saveObservation(prefix, &e.slots[i]); err != nil {
+					return e.abort(err)
+				}
 			}
 		} else {
-			e.act(input.EstimatedInputTokens, nil)
+			if err := e.act(input.EstimatedInputTokens, nil); err != nil {
+				return e.abort(err)
+			}
 		}
 		if cause := context.Cause(e.ctx.StdCtx()); cause != nil {
 			return e.abort(cause)

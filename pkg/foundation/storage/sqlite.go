@@ -33,7 +33,9 @@ func NewSQLiteStore(ctx context.Context, path string, opts StoreOptions) (*SQLit
 	_, err = db.ExecContext(ctx, `PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, state_json BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS events(session_id TEXT NOT NULL, seq INTEGER NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json BLOB NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(session_id,seq));
-CREATE TABLE IF NOT EXISTS checkpoints(ref TEXT PRIMARY KEY, status TEXT NOT NULL, data BLOB NOT NULL);`)
+CREATE TABLE IF NOT EXISTS checkpoints(ref TEXT PRIMARY KEY, status TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS tool_progress(session_id TEXT NOT NULL,agent_id TEXT NOT NULL,message_id TEXT NOT NULL,turn_id TEXT NOT NULL,position INTEGER NOT NULL,message BLOB NOT NULL,PRIMARY KEY(session_id,agent_id,message_id));
+CREATE INDEX IF NOT EXISTS tool_progress_turn ON tool_progress(session_id,turn_id);`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -144,6 +146,16 @@ func (s *SQLiteStore) commit(ctx context.Context, b CommitBatch, historyOnly boo
 	_, err = tx.ExecContext(ctx, `INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET seq=excluded.seq,state_json=excluded.state_json`, b.SessionID, seq+int64(len(events)), raw)
 	if err != nil {
 		return CommitReceipt{}, err
+	}
+	for _, turn := range b.FinalizeToolTurns {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM tool_progress WHERE session_id=? AND turn_id=? AND position>=0`, b.SessionID, strconv.FormatUint(turn, 10)); err != nil {
+			return CommitReceipt{}, err
+		}
+	}
+	for _, id := range b.DeliveredAsync {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM tool_progress WHERE session_id=? AND message_id=? AND position=-1`, b.SessionID, id); err != nil {
+			return CommitReceipt{}, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return CommitReceipt{}, err
