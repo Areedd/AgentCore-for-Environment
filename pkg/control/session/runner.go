@@ -397,22 +397,7 @@ func (a *actor) launch(message kernel.Message, paused *turn.Result, decision *ke
 	}()
 }
 func transcriptEvents(r turn.Result) []storage.PendingEvent {
-	events := make([]storage.PendingEvent, 0, len(r.Transcript)+2)
-	for _, m := range r.Transcript {
-		kind := storage.EventAssistantMessage
-		switch {
-		case m.Name == "core_notice":
-			kind = storage.EventSystemNotice
-		case m.Name == kernel.AsyncResultName:
-			kind = storage.EventToolResult
-		case m.Role == kernel.RoleUser:
-			kind = storage.EventUserMessage
-		case m.Role == kernel.RoleTool:
-			kind = storage.EventToolResult
-		}
-		raw, _ := json.Marshal(m)
-		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: kind, Payload: raw})
-	}
+	events := storage.TranscriptEvents(r.TurnID, r.Transcript)
 	if r.State == turn.Completed || r.State == turn.Aborted {
 		raw, _ := json.Marshal(r.Metrics)
 		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: storage.EventTurnMetrics, Payload: raw})

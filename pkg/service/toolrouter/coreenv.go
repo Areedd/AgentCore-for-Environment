@@ -106,6 +106,8 @@ type ConfigPatch struct {
 }
 
 type DelegateRequest struct {
+	Retention    string   `json:"retention,omitempty"`
+	AgentID      string   `json:"agent_id,omitempty"`
 	Task         string   `json:"task"`
 	AllowedTools []string `json:"allowed_tools"`
 	MaxSteps     int64    `json:"max_steps"`
@@ -113,6 +115,7 @@ type DelegateRequest struct {
 }
 
 type DelegateResult struct {
+	AgentID string `json:"agent_id,omitempty"`
 	Summary string `json:"summary"`
 	// 仅报告该 Agent 历次续跑累计的模型用量。后代任务已通过各级祖先账本计入自身用量，调用方不得再扣费。
 	Usage      kernel.Usage       `json:"usage"`

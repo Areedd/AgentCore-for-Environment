@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -50,6 +51,7 @@ func definitions(opts StoreOptions) (*settingsDef, error) {
 }
 
 type stateData struct {
+	Children         map[string]ChildHistory `json:",omitempty"`
 	Revision         int64
 	Memory           map[string]MemoryItem
 	MemoryRevisions  map[string]int64
@@ -127,7 +129,7 @@ func (v *stateView) ReadSettings(ctx context.Context, query string) (SettingsSna
 	return out, nil
 }
 func (v *stateView) WithMutations(ms []kernel.StateMutation) (StateView, error) {
-	next := &stateView{data: copyutil.Clone(v.data), base: v.base, definitions: v.definitions}
+	next := &stateView{data: v.data.clone(), base: v.base, definitions: v.definitions}
 	for _, m := range ms {
 		if err := next.apply(m); err != nil {
 			return nil, err
@@ -135,8 +137,24 @@ func (v *stateView) WithMutations(ms []kernel.StateMutation) (StateView, error) 
 	}
 	return next, nil
 }
+
+func (s stateData) clone() stateData {
+	// Child records are immutable. Append replaces one record and allocates its new event slice.
+	children := s.Children
+	s.Children = nil
+	next := copyutil.Clone(s)
+	next.Children = maps.Clone(children)
+	return next
+}
+
 func (v *stateView) apply(m kernel.StateMutation) error {
-	if m.CallID == "" || m.ExpectedRevision < 0 || len(m.Value) > 64<<10 {
+	if m.CallID == "" || m.ExpectedRevision < 0 {
+		return ErrInvalid
+	}
+	if m.Kind == kernel.MutationChildTurn || m.Kind == kernel.MutationChildSession {
+		return v.appendChild(m)
+	}
+	if len(m.Value) > 64<<10 {
 		return ErrInvalid
 	}
 	s := &v.data

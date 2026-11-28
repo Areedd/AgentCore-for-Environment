@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -32,13 +33,15 @@ type continuation struct {
 	cancel         context.CancelFunc
 	suspension     kernel.Suspension
 	stop           func() bool
+	history        storage.ChildHistory
 }
 type orchestrator struct {
-	opts    Options
-	deps    Dependencies
-	writes  map[string]bool
-	mu      sync.Mutex
-	pending map[kernel.CheckpointRef]*continuation
+	opts      Options
+	deps      Dependencies
+	writes    map[string]bool
+	mu        sync.Mutex
+	pending   map[kernel.CheckpointRef]*continuation
+	followups map[followupKey]bool
 }
 
 func New(opts Options, deps Dependencies) (Orchestrator, error) {
@@ -60,7 +63,7 @@ func New(opts Options, deps Dependencies) (Orchestrator, error) {
 		}
 		writes[name] = true
 	}
-	return &orchestrator{opts: opts, deps: deps, writes: writes, pending: map[kernel.CheckpointRef]*continuation{}}, nil
+	return &orchestrator{opts: opts, deps: deps, writes: writes, pending: map[kernel.CheckpointRef]*continuation{}, followups: map[followupKey]bool{}}, nil
 }
 
 type invocation struct {
@@ -181,7 +184,12 @@ func (o *orchestrator) Delegate(ctx *kernel.RunContext, req DelegateRequest) (De
 	}
 	lifetime, cancel := context.WithCancel(inv.lifetime)
 	entry := &continuation{owner: inv.owner, task: copyutil.Clone(req), depth: inv.depth + 1, parentLifetime: inv.lifetime, lifetime: lifetime, cancel: cancel}
-	return o.run(ctx, inv, entry, router, grants, kernel.ScopeOptions{Metadata: kernel.ScopeMetadata{Kind: kernel.ScopeSubAgent}, Limits: kernel.BudgetLimits{MaxTokens: tokens, MaxSteps: steps}}, nil, nil)
+	entry.history, err = o.followupHistory(inv, req)
+	if err != nil {
+		cancel()
+		return DelegateResult{}, err
+	}
+	return o.run(ctx, inv, entry, router, grants, kernel.ScopeOptions{Metadata: kernel.ScopeMetadata{Kind: kernel.ScopeSubAgent, AgentID: req.AgentID}, Limits: kernel.BudgetLimits{MaxTokens: tokens, MaxSteps: steps}}, nil, nil)
 }
 
 // Resume 仅接受本实例创建且仍绑定同一活跃父调用的续跑记录。仅加载已落盘的检查点不能获得续跑权限。
@@ -223,12 +231,16 @@ func (o *orchestrator) Resume(ctx *kernel.RunContext, req ResumeRequest) (Delega
 }
 
 // 复制数据快照，但不继承父任务的上下文选择。子任务的上下文变更只引用其私有消息，不作为变更提案交给父任务。
-func childState(parent storage.StateView) (storage.StateView, error) {
+func childState(parent storage.StateView, private kernel.ContextSelection) (storage.StateView, error) {
 	selection := parent.Selection()
-	if len(selection.PinnedMessageIDs) == 0 && len(selection.ExcludedMessageIDs) == 0 {
+	if slices.Equal(selection.PinnedMessageIDs, private.PinnedMessageIDs) && slices.Equal(selection.ExcludedMessageIDs, private.ExcludedMessageIDs) {
 		return parent.WithMutations(nil)
 	}
-	return parent.WithMutations([]kernel.StateMutation{{CallID: "child-context", Kind: kernel.MutationContextUpdate, TargetID: "context", ExpectedRevision: selection.Revision, Value: json.RawMessage(`{}`)}})
+	raw, err := json.Marshal(private)
+	if err != nil {
+		return nil, err
+	}
+	return parent.WithMutations([]kernel.StateMutation{{CallID: "child-context", Kind: kernel.MutationContextUpdate, TargetID: "context", ExpectedRevision: selection.Revision, Value: raw}})
 }
 
 func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *continuation, router toolrouter.ToolRouter, grants []string, options kernel.ScopeOptions, cp *storage.Checkpoint, decision *kernel.ApprovalDecision) (out DelegateResult, err error) {
@@ -254,12 +266,12 @@ func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *con
 			return out, err
 		}
 	}
-	state, err := childState(inv.State)
+	state, err := childState(inv.State, entry.history.Selection)
 	if err != nil {
 		return out, err
 	}
 	defer state.Close()
-	history := ephemeral.HistorySnapshot{SessionID: child.Metadata().SessionID}
+	history := ephemeral.HistorySnapshot{SessionID: child.Metadata().SessionID, PendingEvents: entry.history.Events}
 	var result turn.Result
 	if cp == nil {
 		result = o.deps.Turns.Run(child, turn.Request{State: state, SessionID: child.Metadata().SessionID, TurnID: child.Metadata().TurnID, AgentID: child.Metadata().AgentID, History: history, Input: kernel.Message{Role: kernel.RoleUser, Content: entry.task.Task}, MaxSteps: options.Limits.MaxSteps})
@@ -276,10 +288,25 @@ func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *con
 	switch result.State {
 	case turn.Completed:
 		out.Summary = result.FinalText
+		selection := entry.history.Selection
 		for _, m := range result.Mutations {
-			if m.Kind != kernel.MutationContextUpdate {
+			if m.Kind == kernel.MutationContextUpdate {
+				selection = kernel.ContextSelection{}
+				if err := json.Unmarshal(m.Value, &selection); err != nil {
+					return DelegateResult{}, err
+				}
+			} else {
 				out.Mutations = append(out.Mutations, copyutil.Clone(m))
 			}
+		}
+		if entry.history.Kind != "" {
+			delta := storage.ChildHistory{ParentAgentID: inv.owner.agent, Selection: selection, Events: storage.TranscriptEvents(inv.owner.turn, result.Transcript)}
+			raw, err := json.Marshal(delta)
+			if err != nil {
+				return DelegateResult{}, err
+			}
+			out.AgentID = child.Metadata().AgentID
+			out.Mutations = append(out.Mutations, kernel.StateMutation{CallID: inv.owner.call, Kind: entry.history.Kind, TargetID: out.AgentID, ExpectedRevision: entry.history.Revision, Value: raw})
 		}
 		return out, nil
 	case turn.Suspended:

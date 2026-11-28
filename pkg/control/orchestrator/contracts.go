@@ -33,7 +33,7 @@ type DelegateResult = toolrouter.DelegateResult
 type ResumeRequest = toolrouter.DelegateResumeRequest
 
 // Orchestrator 派生 ScopeSubAgent、收窄继承的工具权限，并使用独立的 TurnBuffer。空授权列表只保留本轮的控制工具。
-// 嵌套调用 core.delegate 必须显式授权，且当前深度须小于 MaxDepth。完成后仅向父任务返回摘要，子任务记录不进入父会话历史或 EventLog。
+// 嵌套调用 core.delegate 必须显式授权，且当前深度须小于 MaxDepth。主 Agent 可保留子任务并按 ID 续派。子任务私有记录不进入父会话历史或 EventLog。
 // 需要审批时返回挂起状态，使各级调用方均可暂停，无需保留等待协程。主 Agent 负责询问用户并转交决定，不能代用户批准。
 // Resume 沿用已保存的进度和权限。再次挂起时保留其他待处理及已完成的调用，并生成新的检查点 ID。
 // 子任务用量沿预算账本向上累计，父任务不重复扣费。子任务默认只读 Env 0，显式授权的写入也只能向父任务提交暂存提案。

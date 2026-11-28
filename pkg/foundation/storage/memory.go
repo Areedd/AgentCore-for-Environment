@@ -64,7 +64,7 @@ func (s *MemoryStore) OpenState(ctx context.Context, scope kernel.ScopeMetadata)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	d := copyutil.Clone(s.get(scope.SessionID).state)
+	d := s.get(scope.SessionID).state.clone()
 	return &stateView{data: d, base: d.Revision, definitions: s.defs}, nil
 }
 func (s *MemoryStore) Commit(ctx context.Context, b CommitBatch) (CommitReceipt, error) {

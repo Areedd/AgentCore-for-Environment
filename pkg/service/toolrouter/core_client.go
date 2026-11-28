@@ -100,7 +100,14 @@ func NewCoreEnv(deps CoreEnvDependencies) (CoreEnvClient, error) {
 	for _, name := range []string{ToolConfigPatch, ToolConfigReset} {
 		add(name, map[string]any{"expected_revision": integer, "values": map[string]any{"type": "object", "minProperties": 1}}, "expected_revision", "values")
 	}
-	add(ToolDelegate, map[string]any{"task": str, "allowed_tools": arr, "max_steps": integer, "max_tokens": integer}, "task", "allowed_tools", "max_steps", "max_tokens")
+	add(ToolDelegate, map[string]any{
+		"task": str, "allowed_tools": arr, "max_steps": integer, "max_tokens": integer,
+		"retention": map[string]any{"enum": []string{"turn", "session"}},
+		"agent_id":  map[string]any{"type": "string", "minLength": 1},
+	}, "task", "allowed_tools", "max_steps", "max_tokens")
+	delegate := c.defs[ToolDelegate]
+	delegate.Description = "Delegate a task with the specified tools and budget. The main agent can set retention to turn or session on creation, then pass the returned agent_id with a new task to continue its private conversation. Omit retention on follow-ups. Send one follow-up per agent per step."
+	c.defs[ToolDelegate] = delegate
 	return c, nil
 }
 func (c *coreClient) Name() string { return Namespace }
@@ -337,7 +344,11 @@ func delegateOutput(r DelegateResult, err error) (CallResult, error) {
 		}
 		return CallResult{Suspension: r.Suspension}, nil
 	}
-	out, err := coreOutput(map[string]any{"summary": r.Summary, "usage": r.Usage})
+	fields := map[string]any{"summary": r.Summary, "usage": r.Usage}
+	if r.AgentID != "" {
+		fields["agent_id"] = r.AgentID
+	}
+	out, err := coreOutput(fields)
 	out.Mutations = r.Mutations
 	return out, err
 }

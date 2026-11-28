@@ -12,6 +12,9 @@ const (
 	MutationPreferencePatch MutationKind = "preference_patch"
 	MutationPreferenceReset MutationKind = "preference_reset"
 	MutationContextUpdate   MutationKind = "context_update"
+	// 由编排器生成的私有对话增量。轮内增量只参与覆盖层与审批检查点。
+	MutationChildTurn    MutationKind = "child_turn"
+	MutationChildSession MutationKind = "child_session"
 )
 
 // StateMutation 是仅由 Env 0 生成且经过校验的变更提案。归属取自可信作用域，不能由外部输出或模型 JSON 指定。工具批次完成后合并提案，只有轮次被接纳并提交后才落盘。
