@@ -54,6 +54,17 @@ func TestOptionsEnvironmentPrecedence(t *testing.T) {
 	}
 }
 
+func TestTokenBudgetAndContextDefaults(t *testing.T) {
+	opts, _, err := parseOptions([]string{"--env-file", ""}, io.Discard)
+	if err != nil || opts.Config.TurnBudget.MaxTokens != 0 || opts.Config.SessionBudget.MaxTokens != 0 || opts.Config.ContextWindow != 128000 || opts.Config.TurnBudget.MaxSteps != 8 {
+		t.Fatal("incorrect default limits", err)
+	}
+	opts, _, err = parseOptions([]string{"--env-file", "", "--max-tokens", "12000", "--session-max-tokens", "80000"}, io.Discard)
+	if err != nil || opts.Config.TurnBudget.MaxTokens != 12000 || opts.Config.SessionBudget.MaxTokens != 80000 || opts.Config.ContextWindow != 128000 {
+		t.Fatal("explicit token limits not applied", err)
+	}
+}
+
 func TestBatchCLIWaitsForPersistence(t *testing.T) {
 	opts := host.DefaultOptions()
 	opts.Demo = true

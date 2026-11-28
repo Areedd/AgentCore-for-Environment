@@ -296,6 +296,6 @@ func (p *processor) Read(scope *kernel.RunContext, req ReadRequest, raw io.ReadC
 		return o
 	}
 	o.Result = &ref
-	o.Content += "\nStored result " + ref.ID + "; use core.result_read/result_search."
+	o.Content = ref.ID
 	return o
 }

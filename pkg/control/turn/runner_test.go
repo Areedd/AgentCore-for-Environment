@@ -361,7 +361,7 @@ func TestAggregateSpillAndArchiveReadDoNotReplay(t *testing.T) {
 			if id == "" {
 				t.Error("no aggregate spill")
 			}
-			return ct.Reply("", ct.Call("read", "core.result_read", `{"result_id":"`+id+`","max_bytes":32}`)), nil
+			return ct.Reply("", ct.Call("read", "core.result_read", `{"result_id":"`+id+`","line_count":1,"max_bytes":32}`)), nil
 		default:
 			obs := ct.Observations(r.Messages)
 			if obs[len(obs)-1].Result == nil {

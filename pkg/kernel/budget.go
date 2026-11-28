@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync/atomic"
 )
@@ -22,6 +23,29 @@ type BudgetSnapshot struct {
 	Limits         BudgetLimits
 	ConsumedTokens int64
 	ConsumedSteps  int64
+}
+
+// BudgetLimitError 记录触发熔断的作用域及当时的实际用量，仍可用 ErrBudgetExceeded 判断。
+type BudgetLimitError struct {
+	Scope       ScopeKind
+	Steps       bool
+	Used, Limit int64
+}
+
+func (e *BudgetLimitError) Error() string {
+	unit := "token"
+	if e.Steps {
+		unit = "step"
+	}
+	return fmt.Sprintf("%s %s budget exhausted (%d used, limit %d)", e.Scope, unit, e.Used, e.Limit)
+}
+func (e *BudgetLimitError) Unwrap() error { return ErrBudgetExceeded }
+
+func (b *BudgetLedger) exhaust(steps bool, used, limit int64) error {
+	scope, _ := FromContext(b.ctx)
+	err := &BudgetLimitError{Scope: scope.Metadata().Kind, Steps: steps, Used: used, Limit: limit}
+	b.cancel(err)
+	return err
 }
 
 // BudgetLedger 归当前作用域所有。计数包含后代用量，不重置、不回滚。快照分别采样 Token 和步骤计数。
@@ -76,39 +100,41 @@ func (b *BudgetLedger) consume(n int64, tokens bool) error {
 	if n < 0 {
 		return ErrInvalidBudget
 	}
-	var exceeded, overflowed bool
+	var exceeded error
+	var overflowed bool
 	for current := b; current != nil; current = current.parent {
 		counter, limit := &current.steps, current.limits.MaxSteps
 		if tokens {
 			counter, limit = &current.tokens, current.limits.MaxTokens
 		}
 		value, overflow := addUsage(counter, n)
-		if overflow || (limit > 0 && value > limit) {
-			exceeded = true
+		if limit > 0 && value > limit {
+			exceeded = current.exhaust(!tokens, value, limit)
+		} else if overflow {
 			current.cancel(ErrBudgetExceeded)
 		}
 		overflowed = overflowed || overflow
 	}
 	if overflowed {
-		return errors.Join(ErrBudgetExceeded, ErrBudgetOverflow)
+		return errors.Join(ErrBudgetExceeded, ErrBudgetOverflow, exceeded)
 	}
-	if exceeded {
-		return ErrBudgetExceeded
+	if exceeded != nil {
+		return exceeded
 	}
 	return context.Cause(b.ctx)
 }
 
 func (b *BudgetLedger) Check() error {
-	var exhausted bool
+	var exhausted error
 	for current := b; current != nil; current = current.parent {
-		if (current.limits.MaxTokens > 0 && current.tokens.Load() >= current.limits.MaxTokens) ||
-			(current.limits.MaxSteps > 0 && current.steps.Load() >= current.limits.MaxSteps) {
-			exhausted = true
-			current.cancel(ErrBudgetExceeded)
+		if used := current.tokens.Load(); current.limits.MaxTokens > 0 && used >= current.limits.MaxTokens {
+			exhausted = current.exhaust(false, used, current.limits.MaxTokens)
+		} else if used := current.steps.Load(); current.limits.MaxSteps > 0 && used >= current.limits.MaxSteps {
+			exhausted = current.exhaust(true, used, current.limits.MaxSteps)
 		}
 	}
-	if exhausted {
-		return ErrBudgetExceeded
+	if exhausted != nil {
+		return exhausted
 	}
 	return context.Cause(b.ctx)
 }

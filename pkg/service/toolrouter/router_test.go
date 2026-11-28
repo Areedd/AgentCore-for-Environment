@@ -193,6 +193,66 @@ func TestCoreWritesStageAndRejectForgedAuthority(t *testing.T) {
 
 type waitingDelegator struct{ done chan struct{} }
 
+func TestResultReadRequiresLineCountAndResumesAtByteBoundary(t *testing.T) {
+	scope := routerScope(t)
+	ctx := scope.StdCtx()
+	store, _ := storage.NewMemoryStore(storage.StoreOptions{})
+	state, _ := store.OpenState(ctx, scope.Metadata())
+	defer state.Close()
+	results, err := storage.NewFileResults(t.TempDir(), storage.ResultOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := results.Begin(ctx, storage.ResultMetadata{SessionID: "s", AgentID: "a", TurnID: 1, MessageID: "m", CallID: "c", ToolName: "env.read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(writer, "一\r\n\n二三四\n末"); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := writer.Finish(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = scope.Provide(toolrouter.ServiceInvocation, toolrouter.Invocation{Scope: scope, State: state}); err != nil {
+		t.Fatal(err)
+	}
+	core, err := toolrouter.NewCoreEnv(toolrouter.CoreEnvDependencies{Results: results})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := call(toolrouter.ToolResultRead)
+	for _, args := range []string{`{}`, `{"line_count":0}`, `{"line_count":101}`} {
+		params := map[string]any{"result_id": ref.ID}
+		if err = json.Unmarshal([]byte(args), &params); err != nil {
+			t.Fatal(err)
+		}
+		req.Arguments, _ = json.Marshal(params)
+		if _, err := core.CallTool(ctx, req); err == nil {
+			t.Fatal("accepted missing or out-of-range line count", args)
+		}
+	}
+	var offset int64
+	for _, tc := range []struct {
+		lines, bytes int
+		want         string
+		more         bool
+	}{{2, 100, "一\r\n\n", true}, {1, 5, "二", true}, {1, 100, "三四\n", true}, {1, 100, "末", false}} {
+		req.Arguments, _ = json.Marshal(map[string]any{"result_id": ref.ID, "line_count": tc.lines, "max_bytes": tc.bytes, "offset": offset})
+		res, err := core.CallTool(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p storage.ResultPage
+		err = json.NewDecoder(res.Output).Decode(&p)
+		res.Output.Close()
+		if err != nil || p.Content != tc.want || p.HasMore != tc.more || p.NextOffset != offset+int64(len(tc.want)) || res.ResultRef == nil || res.ResultRef.ID != ref.ID {
+			t.Fatal("incorrect page", p, err)
+		}
+		offset = p.NextOffset
+	}
+}
+
 func (d waitingDelegator) Delegate(scope *kernel.RunContext, _ toolrouter.DelegateRequest) (toolrouter.DelegateResult, error) {
 	<-scope.StdCtx().Done()
 	close(d.done)

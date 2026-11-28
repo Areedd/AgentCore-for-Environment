@@ -102,6 +102,107 @@ func TestWindowSpillsThenDropsWholeTurnsInConfiguredBatches(t *testing.T) {
 		t.Fatalf("pinned turn missing: %v, %v", ids(next), err)
 	}
 }
+func TestCurrentTurnStepsAreEvictedAsCompleteGroups(t *testing.T) {
+	scope, results := contextFixture(t)
+	local := []kernel.Message{
+		{ID: "user", Role: kernel.RoleUser, Content: "任务"},
+		{ID: "first", Role: kernel.RoleAssistant, Content: strings.Repeat("x", 500), ToolCalls: []kernel.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{ID: "ra", Role: kernel.RoleTool, ToolCallID: "a", Content: "A"},
+		{ID: "rb", Role: kernel.RoleTool, ToolCallID: "b", Content: "B"},
+		{ID: "more", Role: kernel.RoleUser, Content: "补充要求"},
+		{ID: "last", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "c"}}},
+		{ID: "rc", Role: kernel.RoleTool, ToolCallID: "c", Content: "C"},
+	}
+	req := AssembleRequest{LocalBuffer: local, Cache: &CandidateCache{}}
+	old, err := json.Marshal(kernel.Message{ID: "history", Role: kernel.RoleUser, Content: strings.Repeat("y", 500)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.History.PendingEvents = []storage.PendingEvent{{TurnID: 7, Kind: storage.EventUserMessage, Payload: old}}
+	p, _ := New(Options{ContextWindow: 1000, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
+	out, err := p.Assemble(scope, req)
+	if err != nil || len(out.Messages) != len(local)+1 || out.Messages[1].ID != "user" {
+		t.Fatalf("expected old turn to be removed first: %v, %v", out.Messages, err)
+	}
+	p, _ = New(Options{ContextWindow: 360, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
+	check := func(ms []kernel.Message, ids ...string) {
+		t.Helper()
+		var got []string
+		for _, m := range ms {
+			got = append(got, m.ID)
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("message IDs %v, want %v", got, ids)
+		}
+	}
+	out, err = p.Assemble(scope, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(out.Messages, "__core_system__", "user", "more", "last", "rc")
+	next, err := p.Prepare(scope, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(next, "__core_system__", "user", "more", "last", "rc")
+	req.State = pinnedView{pins: []string{"rb"}}
+	out, err = p.Assemble(scope, req)
+	if !errors.Is(err, ErrContextLimit) || len(local[1].Content) != 500 {
+		t.Fatal("expected intact pinned group and oversized request", err)
+	}
+	check(out.Messages, "__core_system__", "user", "first", "ra", "rb", "more", "last", "rc")
+}
+
+func TestPartialOrReplacedToolGroupsArePreserved(t *testing.T) {
+	local := []kernel.Message{
+		{ID: "a", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "c1"}, {ID: "c2"}}},
+		{ID: "r1", Role: kernel.RoleTool, ToolCallID: "c1"},
+		{ID: "r2", Role: kernel.RoleTool, ToolCallID: "c2"},
+		{ID: "b", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "c3"}}},
+	}
+	req := AssembleRequest{LocalBuffer: local}
+	if groups := removableSteps(req, local); len(groups) != 1 || !slices.Equal(groups[0], []string{"a", "r1", "r2"}) {
+		t.Fatal(groups)
+	}
+	changed := slices.Clone(local)
+	changed[2].ID = "from-hook"
+	if groups := removableSteps(req, changed); len(groups) != 0 {
+		t.Fatal(groups)
+	}
+	if groups := removableSteps(req, slices.Delete(slices.Clone(local), 2, 3)); len(groups) != 0 {
+		t.Fatal(groups)
+	}
+}
+
+func TestCurrentTurnEvictsOnlyEnoughUnpinnedSteps(t *testing.T) {
+	scope, results := contextFixture(t)
+	req := AssembleRequest{LocalBuffer: []kernel.Message{{ID: "user", Role: kernel.RoleUser}}}
+	for _, id := range []string{"first", "second", "latest"} {
+		req.LocalBuffer = append(req.LocalBuffer,
+			kernel.Message{ID: id, Role: kernel.RoleAssistant, Content: strings.Repeat(id, 30), ToolCalls: []kernel.ToolCall{{ID: id}}},
+			kernel.Message{ID: id + "-result", Role: kernel.RoleTool, ToolCallID: id},
+		)
+	}
+	for _, pinned := range []bool{false, true} {
+		drop := "first"
+		if pinned {
+			req.State = pinnedView{pins: []string{"first-result"}}
+			drop = "second"
+		}
+		want := []kernel.Message{{ID: "__core_system__", Role: kernel.RoleSystem}}
+		for _, m := range req.LocalBuffer {
+			if m.ID != drop && m.ID != drop+"-result" {
+				want = append(want, m)
+			}
+		}
+		p, _ := New(Options{ContextWindow: ByteEstimator{}.Estimate(want, nil), ToolResultTokenLimit: 1000, Results: results})
+		out, err := p.Assemble(scope, req)
+		if err != nil || !slices.EqualFunc(out.Messages, want, func(a, b kernel.Message) bool { return a.ID == b.ID }) {
+			t.Fatalf("expected to remove only %s, got %v, %v", drop, out.Messages, err)
+		}
+	}
+}
+
 func TestAggregateSpillPreservesHistoryPairsAndReusesIDs(t *testing.T) {
 	scope, results := contextFixture(t)
 	p, _ := New(Options{SystemPrompt: "stable", ContextWindow: 10000, ToolResultTokenLimit: 500, Results: results})
@@ -113,6 +214,11 @@ func TestAggregateSpillPreservesHistoryPairsAndReusesIDs(t *testing.T) {
 	}
 	if len(ms[1].Content) != 1500 || out.Messages[2].ToolCallID != "c1" || out.Messages[0].Content != "stable" {
 		t.Fatal("history or tool pairing changed")
+	}
+	for _, m := range out.Messages[2:] {
+		if m.Result == nil || m.Content != m.Result.ID {
+			t.Fatal("expected only the archived result ID")
+		}
 	}
 	again, err := p.Assemble(scope, req)
 	if err != nil || len(again.ArchivedResults) != 0 || again.Messages[2].Result.ID != out.Messages[2].Result.ID {

@@ -85,8 +85,8 @@ func TestLargeOutputStreamsToArchiveAndExistingRefsDoNotRearchive(t *testing.T) 
 	if obs.IsError || obs.StorageError != "" || obs.Truncated || obs.Result == nil || !obs.Result.Complete || obs.Result.StoredBytes != 2<<20 {
 		t.Fatal(obs)
 	}
-	if source.maxRead > 32<<10 || len(obs.Content) > 512 {
-		t.Fatal("unbounded read or preview")
+	if source.maxRead > 32<<10 || obs.Content != obs.Result.ID {
+		t.Fatal("unbounded read or leaked preview")
 	}
 	before, _ := s.List(scope.StdCtx(), scope.Metadata(), storage.ResultQuery{Limit: 10})
 	page := p.Read(scope, ReadRequest{Call: kernel.ToolCallRequest{CallID: "read"}, ExistingResult: obs.Result}, io.NopCloser(strings.NewReader(strings.Repeat("page", 100))))

@@ -325,9 +325,12 @@ func (c *cli) frame(f Frame) error {
 		c.endLine()
 		c.busy = false
 		clear(c.approvals)
-		if f.Reason == "agent_failed" || f.Reason == "response_save_failed" {
+		switch f.Reason {
+		case "max_steps", "max_tokens":
+			c.status("[budget] %s. History saved.\n", f.Content)
+		case "agent_failed", "response_save_failed":
 			c.status("[failed] %s\n", f.Content)
-		} else {
+		default:
 			c.status("[interrupted] History saved.\n")
 		}
 		if !c.opts.Interactive {
@@ -344,6 +347,12 @@ func (c *cli) frame(f Frame) error {
 		c.status("[%s] %s\n", f.Kind, f.Content)
 	case "closing":
 		c.endLine()
+		if f.Reason == "max_tokens" || f.Reason == "max_steps" {
+			c.status("[budget] %s. Session closing.\n", f.Content)
+			if !c.opts.Interactive {
+				return ErrTurnStopped
+			}
+		}
 		c.status("[closing]\n")
 	}
 	return c.err

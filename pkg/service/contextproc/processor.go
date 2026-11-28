@@ -68,9 +68,11 @@ func (p *processor) messages(req AssembleRequest) ([]kernel.Message, error) {
 	}
 	out := []kernel.Message{{ID: "__core_system__", Role: kernel.RoleSystem, Content: prompt}}
 	visibleTurns := map[uint64]bool{}
+	visibleSteps := map[string]bool{}
 	if req.Cache != nil {
 		for _, id := range selection.PinnedMessageIDs {
 			visibleTurns[req.Cache.hiddenTurn[id]] = true
+			visibleSteps[req.Cache.hiddenStep[id]] = true
 		}
 	}
 	for _, m := range all {
@@ -81,14 +83,29 @@ func (p *processor) messages(req AssembleRequest) ([]kernel.Message, error) {
 			if turn := req.Cache.hiddenTurn[m.ID]; turn != 0 && !visibleTurns[turn] {
 				continue
 			}
+			if step := req.Cache.hiddenStep[m.ID]; step != "" && !visibleSteps[step] {
+				continue
+			}
 			if short, ok := req.Cache.shortened[m.ID]; ok {
 				m = short
 			}
 			m = copyutil.Clone(m)
 		}
+		// 旧会话的已存档工具消息含预览；仅调整模型视图，保留原始历史和主动读取的结果页。
+		if m.Result != nil && strings.HasSuffix(m.Content, "\nStored result "+m.Result.ID+"; use core.result_read/result_search.") {
+			m.Content = resultReference(m, m.Result.ID)
+		}
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+func resultReference(m kernel.Message, id string) string {
+	if m.Name == kernel.AsyncResultName {
+		header, _, _ := strings.Cut(m.Content, "\n")
+		return header + "\n" + id
+	}
+	return id
 }
 func trim(s string, n int) string {
 	if len(s) <= n {
@@ -186,18 +203,15 @@ func (p *processor) FitWindow(scope *kernel.RunContext, req AssembleRequest, mes
 	sort.SliceStable(indices, func(i, j int) bool { return len(messages[indices[i]].Content) > len(messages[indices[j]].Content) })
 	for _, i := range indices {
 		m := &messages[i]
-		if len(m.Content) <= len("Stored result ; use core.result_read.") {
+		// 默认结果编号占 32 字节，短正文直接保留。
+		if m.Result == nil && len(m.Content) <= 32 {
 			continue
 		}
 		ref, created, err := p.archive(scope, *m)
 		if err != nil {
 			return AssembledContext{}, fmt.Errorf("archive result without replaying tool: %w", err)
 		}
-		hint := "Stored result " + ref.ID + "; use core.result_read."
-		if m.Name == kernel.AsyncResultName {
-			header, _, _ := strings.Cut(m.Content, "\n")
-			hint = header + "\n" + hint
-		}
+		hint := resultReference(*m, ref.ID)
 		if len(hint) >= len(m.Content) {
 			continue
 		}
@@ -240,6 +254,25 @@ func (p *processor) FitWindow(scope *kernel.RunContext, req AssembleRequest, mes
 				out.Messages = messages
 				return out, nil
 			}
+		}
+	}
+	for _, step := range removableSteps(req, messages) {
+		remove := make(map[string]bool, len(step))
+		for _, id := range step {
+			remove[id] = true
+		}
+		messages = slices.DeleteFunc(messages, func(m kernel.Message) bool { return remove[m.ID] })
+		if req.Cache != nil {
+			if req.Cache.hiddenStep == nil {
+				req.Cache.hiddenStep = make(map[string]string)
+			}
+			for _, id := range step {
+				req.Cache.hiddenStep[id] = step[0]
+			}
+		}
+		if fits() {
+			out.Messages = messages
+			return out, nil
 		}
 	}
 	out.Messages = messages

@@ -79,7 +79,10 @@ func NewCoreEnv(deps CoreEnvDependencies) (CoreEnvClient, error) {
 	}
 	add(ToolListEnvs, nil)
 	add(ToolResultList, map[string]any{"query": str, "cursor": str, "limit": positive})
-	add(ToolResultRead, map[string]any{"result_id": str, "offset": integer, "max_bytes": map[string]any{"type": "integer", "minimum": 4, "maximum": 65536}}, "result_id")
+	add(ToolResultRead, map[string]any{"result_id": str, "line_count": positive, "offset": integer, "max_bytes": map[string]any{"type": "integer", "minimum": 4, "maximum": 65536}}, "result_id", "line_count")
+	readDef := c.defs[ToolResultRead]
+	readDef.Description = "Read an archived tool result by ID. Specify 1-100 lines. Continue at NextOffset when HasMore is true; the byte limit can split a long line."
+	c.defs[ToolResultRead] = readDef
 	add(ToolResultSearch, map[string]any{"result_id": str, "query": str, "cursor": str, "limit": positive}, "result_id", "query")
 	for _, name := range []string{ToolContextRead, ToolContextSearch} {
 		add(name, map[string]any{"message_id": str, "query": str, "cursor": str, "limit": positive, "max_bytes": map[string]any{"type": "integer", "minimum": 4, "maximum": 65536}})
@@ -171,13 +174,14 @@ func (c *coreClient) CallTool(ctx context.Context, req ToolCallRequest) (CallRes
 		}
 	}
 	var q struct {
-		ID       string `json:"id"`
-		ResultID string `json:"result_id"`
-		Query    string `json:"query"`
-		Cursor   string `json:"cursor"`
-		Limit    int    `json:"limit"`
-		Offset   int64  `json:"offset"`
-		MaxBytes int64  `json:"max_bytes"`
+		ID        string `json:"id"`
+		ResultID  string `json:"result_id"`
+		Query     string `json:"query"`
+		Cursor    string `json:"cursor"`
+		Limit     int    `json:"limit"`
+		Offset    int64  `json:"offset"`
+		MaxBytes  int64  `json:"max_bytes"`
+		LineCount int    `json:"line_count"`
 	}
 	_ = json.Unmarshal(req.Arguments, &q)
 	if q.Limit == 0 {
@@ -201,6 +205,23 @@ func (c *coreClient) CallTool(ctx context.Context, req ToolCallRequest) (CallRes
 	case ToolResultRead:
 		var page storage.ResultPage
 		page, err = c.deps.Results.Read(ctx, inv.Scope.Metadata(), q.ResultID, q.Offset, q.MaxBytes)
+		if err == nil {
+			// 在已按 UTF-8 字节边界限长的结果页内计算行尾，续读沿用同一字节游标。
+			end := 0
+			for range q.LineCount {
+				i := strings.IndexByte(page.Content[end:], '\n')
+				if i < 0 {
+					end = len(page.Content)
+					break
+				}
+				end += i + 1
+			}
+			if end < len(page.Content) {
+				page.Content = page.Content[:end]
+				page.NextOffset = page.Offset + int64(end)
+				page.HasMore = true
+			}
+		}
 		value = page
 		ref = &page.Result
 	case ToolResultSearch:

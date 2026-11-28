@@ -286,10 +286,11 @@ func (a *actor) publishFrame(frame gateway.Frame) {
 	}
 }
 func outcomeReason(err error) string {
+	var budget *kernel.BudgetLimitError
 	switch {
 	case err == nil:
 		return "end_turn"
-	case errors.Is(err, turn.ErrMaxSteps):
+	case errors.Is(err, turn.ErrMaxSteps), errors.As(err, &budget) && budget.Steps:
 		return "max_steps"
 	case errors.Is(err, turn.ErrMaxOutputTokens), errors.Is(err, kernel.ErrBudgetExceeded):
 		return "max_tokens"
@@ -412,7 +413,7 @@ func transcriptEvents(r turn.Result) []storage.PendingEvent {
 		raw, _ := json.Marshal(m)
 		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: kind, Payload: raw})
 	}
-	if r.State == turn.Completed {
+	if r.State == turn.Completed || r.State == turn.Aborted {
 		raw, _ := json.Marshal(r.Metrics)
 		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: storage.EventTurnMetrics, Payload: raw})
 	}
@@ -615,6 +616,9 @@ func (a *actor) acceptCommit(result CommitResult) {
 			frame.Content = a.final.FinalText
 			if frame.Content == "" {
 				frame.Content = "Interrupted history saved."
+				if errors.Is(a.final.Err, kernel.ErrBudgetExceeded) {
+					frame.Content = a.final.Err.Error()
+				}
 			}
 		}
 		a.publishFrame(frame)
@@ -642,7 +646,7 @@ func (a *actor) beginShutdown(stop stopRequest) {
 	a.timer = time.NewTimer(time.Until(a.deadline))
 	a.timerCh = a.timer.C
 	a.interrupt(stop.cause)
-	a.publish("closing", stop.cause.Error(), nil)
+	a.publishFrame(gateway.Frame{Kind: "closing", Reason: outcomeReason(stop.cause), Content: stop.cause.Error()})
 }
 
 // 保留上一轮中断期间已接纳的下一条输入，关闭时无需为它启动模型或工具。

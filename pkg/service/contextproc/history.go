@@ -19,6 +19,7 @@ type CandidateCache struct {
 	byID       map[string]int
 	localCount int
 	hiddenTurn map[string]uint64
+	hiddenStep map[string]string
 	shortened  map[string]kernel.Message
 }
 
@@ -149,4 +150,57 @@ func removableTurns(req AssembleRequest, messages []kernel.Message, current uint
 		}
 	}
 	return turns, ids, nil
+}
+
+// 按本轮原始顺序识别较早的完整工具步骤。Hook 可以改写视图，因此还需核对最终请求中的调用及回包。
+func removableSteps(req AssembleRequest, messages []kernel.Message) [][]string {
+	positions := make(map[string]int, len(messages))
+	for i, m := range messages {
+		if _, duplicate := positions[m.ID]; duplicate {
+			positions[m.ID] = -1
+		} else {
+			positions[m.ID] = i
+		}
+	}
+	pinned := map[string]bool{}
+	if req.State != nil {
+		for _, id := range req.State.Selection().PinnedMessageIDs {
+			pinned[id] = true
+		}
+	}
+	var groups [][]string
+	var previous []string
+	for i, m := range req.LocalBuffer {
+		pos, visible := positions[m.ID]
+		if !visible || pos < 0 || m.Role != kernel.RoleAssistant || len(m.ToolCalls) == 0 || messages[pos].Role != kernel.RoleAssistant {
+			continue
+		}
+		// 看到下一次实际调用后，才允许淘汰上一次调用。
+		if previous != nil {
+			groups = append(groups, previous)
+		}
+		previous = nil
+		count := len(m.ToolCalls)
+		if pinned[m.ID] || count >= len(req.LocalBuffer)-i || count >= len(messages)-pos || !reflect.DeepEqual(m.ToolCalls, messages[pos].ToolCalls) {
+			continue
+		}
+		pending := make(map[string]bool, count)
+		for _, call := range m.ToolCalls {
+			pending[call.ID] = call.ID != ""
+		}
+		group := []string{m.ID}
+		for j := 1; j <= count; j++ {
+			reply, shown := req.LocalBuffer[i+j], messages[pos+j]
+			if reply.Role != kernel.RoleTool || shown.Role != kernel.RoleTool || reply.ID != shown.ID || positions[shown.ID] != pos+j ||
+				reply.ToolCallID != shown.ToolCallID || !pending[reply.ToolCallID] || pinned[reply.ID] {
+				break
+			}
+			delete(pending, reply.ToolCallID)
+			group = append(group, reply.ID)
+		}
+		if len(group) == count+1 && (pos+count+1 == len(messages) || messages[pos+count+1].Role != kernel.RoleTool) {
+			previous = group
+		}
+	}
+	return groups
 }

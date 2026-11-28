@@ -224,6 +224,9 @@ func (e *execution) charge(usage kernel.Usage) error {
 	}
 	e.usage.PromptTokens = add(e.usage.PromptTokens, usage.PromptTokens)
 	e.usage.CompletionTokens = add(e.usage.CompletionTokens, usage.CompletionTokens)
+	if usage.PromptTokens <= math.MaxInt64-usage.CompletionTokens {
+		return e.ctx.Budget.ConsumeTokens(usage.PromptTokens + usage.CompletionTokens)
+	}
 	a := e.ctx.Budget.ConsumeTokens(usage.PromptTokens)
 	b := e.ctx.Budget.ConsumeTokens(usage.CompletionTokens)
 	return errors.Join(a, b)

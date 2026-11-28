@@ -189,8 +189,8 @@ go run ./cmd/agent --tools demo.echo --max-steps 2 --max-output-tokens 128 --max
 | `--tools` | 空（全部开放） | 逗号分隔的允许工具列表；`none` 仅保留 `core.finish/fail/notify` |
 | `--max-output-tokens` | `512` | 单次模型请求的最大输出 Token |
 | `--max-steps` | `8` | 单 Turn 最大推理步数 |
-| `--max-tokens` | `16000` | 单 Turn Token 熔断阈值 |
-| `--session-max-tokens` | `64000` | 单 Session 总 Token 熔断阈值 |
+| `--max-tokens` | `0`（不限） | 单 Turn 累计输入与输出 Token 的可选上限；审批续跑沿用该轮预算 |
+| `--session-max-tokens` | `0`（不限） | 整个会话累计 Token 的可选上限 |
 | `--model-concurrency` | `4` | 模型实例级并发请求上限 |
 | `--context-window` | `128000` | 上下文窗口预算 |
 | `--context-drop-turns` | `1` | 工具正文转存后仍超限时，每批移出最早的几个完整历史 Turn。设为 0 可关闭旧轮淘汰 |
@@ -327,11 +327,17 @@ func main() {
 
 ### 模型请求如何组装和检查窗口
 
+默认每次请求的窗口是 128,000 Token，包含工具定义、消息和预留输出。同一对话可通过多次请求累计使用超过 128,000 Token。显式设置累计额度后，触发熔断时 CLI 通过 `[budget]` 显示作用域、已用量与上限。
+
 每个 Turn 从会话历史开始，每个后续模型步骤追加本轮新产生的消息。Core 组装系统指令、当前选中的消息及可用工具，候选阶段没有长度或消息条数限制。上层可用 `manage_context` 修改本次请求的消息，再用 `before_think` 修改完整的 `model.ChatRequest`。
 
-每次发送前，Core 在同一个环节检查最终请求，包括工具定义和预留输出空间。超过总窗口或工具结果额度时，优先把较长的工具正文替换为可读取的存档编号。如果仍超限，按 `--context-drop-turns` 分批移出最早的可淘汰 Turn，每批后复核。当前 Turn、系统指令和含固定消息的 Turn 均保留。无法满足额度时返回 `contextproc.ErrContextLimit`。这一流程在没有 Hook 时照常执行。窗口处理只影响模型视图，原始消息仍可通过 Env 0 查询。
+每次发送前，Core 检查最终请求，包括工具定义和预留输出空间。超过总窗口或工具结果额度时，先将较长的工具正文替换为存档编号，再按 `--context-drop-turns` 分批移出最早的可淘汰历史 Turn。若仍超限，则从当前 Turn 最早的完整工具步骤开始逐组移出，每组包含一次助手输出及其全部工具回包。每移出一组即复核，满足额度就停止。
+
+窗口回收保留当前 Turn 的所有用户输入、系统指令、固定消息所在的整组以及最近一次工具调用及其回包。即使关闭旧轮淘汰，仍可回收本轮较早步骤。受保护内容本身超限时，Core 在发送请求前返回 `contextproc.ErrContextLimit`。这一流程无需配置 Hook，移出的原始消息仍可通过 Env 0 查询。
 
 ### 完整 Env 0 工具清单与权限边界
+
+工具正文单项超过 256 KiB 或装配时触发累计转存，成功存档后模型只看到被替换正文的结果 ID。短结果照常直接返回。回读示例为 `core.result_read({"result_id":"…","line_count":10})`。每页必须指定 1–100 行，同时受字节数限制（默认 4 KiB，最高 64 KiB）。行按存档中的实际换行符计算，单行 JSON 或超长行可能分多页。返回 `HasMore` 时用 `NextOffset` 作为下一次请求的 `offset`。使用工具白名单时，按需将 `core.result_read` 加入白名单。
 
 | 能力域 | 模型权限 | 工具列表 |
 | --- | --- | --- |

@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -159,6 +160,44 @@ func TestCLIInterruptPersistsHistory(t *testing.T) {
 		t.Fatal("CLI lost interrupted history or admitted busy input")
 	}
 	c.quit(t)
+}
+
+func TestCLIBudgetStopAfterApproval(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Demo = true
+	opts.DataDir = t.TempDir()
+	opts.Config.TurnBudget.MaxTokens = 3
+	h := openHost(t, opts, Dependencies{})
+	c := startCLI(t, h)
+	c.send(t, "approve")
+	c.status.wait(t, "/approve 1 or /reject 1", 1)
+	c.send(t, "/approve 1")
+	c.status.wait(t, "[budget] turn token budget exhausted (4 used, limit 3). History saved.", 1)
+	for _, e := range h.history(t, "s") {
+		if e.Kind == storage.EventTurnMetrics {
+			var metrics struct {
+				Steps int64
+				Usage kernel.Usage
+			}
+			if err := json.Unmarshal(e.Payload, &metrics); err != nil || metrics.Steps != 2 || metrics.Usage.PromptTokens+metrics.Usage.CompletionTokens != 4 {
+				t.Fatalf("wrong interrupted metrics: %s", e.Payload)
+			}
+			c.quit(t)
+			return
+		}
+	}
+	t.Fatal("missing interrupted metrics")
+}
+
+func TestCLISessionBudgetClosing(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Demo = true
+	opts.DataDir = t.TempDir()
+	opts.Config.SessionBudget.MaxTokens = 1
+	h := openHost(t, opts, Dependencies{})
+	c := startCLI(t, h)
+	c.send(t, "hello")
+	c.status.wait(t, "[budget] session token budget exhausted (2 used, limit 1)", 1)
 }
 
 func TestCLIEOFClosesBlockedInputAndLeavesShutdownToHost(t *testing.T) {
