@@ -29,12 +29,13 @@ type ResultOptions struct {
 
 // FileResults 在宿主进程内独占存档目录。只对外展示写入完成的目录，启动时清除未完成的目录。
 type FileResults struct {
-	mu     sync.Mutex
-	root   string
-	opts   ResultOptions
-	items  map[string]ResultMetadata
-	used   map[string]int64
-	active int
+	mu        sync.Mutex
+	root      string
+	opts      ResultOptions
+	items     map[string]ResultMetadata
+	byMessage map[[3]string]kernel.ResultRef
+	used      map[string]int64
+	active    int
 }
 
 func NewFileResults(root string, opts ResultOptions) (*FileResults, error) {
@@ -56,7 +57,7 @@ func NewFileResults(root string, opts ResultOptions) (*FileResults, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
-	s := &FileResults{root: root, opts: opts, items: map[string]ResultMetadata{}, used: map[string]int64{}}
+	s := &FileResults{root: root, opts: opts, items: map[string]ResultMetadata{}, byMessage: map[[3]string]kernel.ResultRef{}, used: map[string]int64{}}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
@@ -89,7 +90,7 @@ func NewFileResults(root string, opts ResultOptions) (*FileResults, error) {
 		if m.Ref.ID != e.Name() || st.Size() != m.Ref.StoredBytes || m.SessionID == "" || m.AgentID == "" {
 			return nil, ErrInvalid
 		}
-		s.items[m.Ref.ID] = m
+		s.index(m)
 		s.used[m.SessionID] += st.Size()
 	}
 	return s, nil
@@ -274,10 +275,27 @@ func (w *fileWriter) Finish(ctx context.Context, complete bool) (kernel.ResultRe
 	}
 	w.closed = true
 	w.store.mu.Lock()
-	w.store.items[w.metadata.Ref.ID] = w.metadata
+	w.store.index(w.metadata)
 	w.store.active--
 	w.store.mu.Unlock()
 	return w.metadata.Ref, nil
+}
+
+// index 在启动扫描期间或持锁时调用。多个旧存档共用消息 ID 时沿用 List 的编号顺序。
+func (s *FileResults) index(m ResultMetadata) {
+	s.items[m.Ref.ID] = m
+	key := [3]string{m.SessionID, m.AgentID, m.MessageID}
+	if prior, ok := s.byMessage[key]; !ok || prior.ID > m.Ref.ID {
+		s.byMessage[key] = m.Ref
+	}
+}
+
+// MessageResult 仅查询当前会话、当前 Agent 已落盘的消息存档。
+func (s *FileResults) MessageResult(scope kernel.ScopeMetadata, id string) (kernel.ResultRef, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref, ok := s.byMessage[[3]string{scope.SessionID, scope.AgentID, id}]
+	return ref, ok
 }
 func (s *FileResults) metadata(scope kernel.ScopeMetadata, id string) (ResultMetadata, error) {
 	s.mu.Lock()

@@ -415,7 +415,7 @@ func TestAggregateSpillAndArchiveReadDoNotReplay(t *testing.T) {
 		calls.Add(1)
 		return ct.Output(strings.Repeat("x", 6000)), nil
 	})
-	processor, err := contextproc.New(contextproc.Options{ContextWindow: 1000000, ToolResultTokenLimit: 10000, Results: f.Results})
+	processor, err := contextproc.New(contextproc.Options{Estimator: contextproc.ByteEstimator{}, ContextWindow: 1000000, ToolResultTokenLimit: 10000, Results: f.Results})
 	if err != nil {
 		t.Fatal(err)
 	}

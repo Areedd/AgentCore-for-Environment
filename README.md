@@ -333,7 +333,23 @@ func main() {
 
 每个 Turn 从会话历史开始，每个后续模型步骤追加本轮新产生的消息。Core 组装系统指令、当前选中的消息及可用工具，候选阶段没有长度或消息条数限制。上层可用 `manage_context` 修改本次请求的消息，再用 `before_think` 修改完整的 `model.ChatRequest`。
 
-每次发送前，Core 检查最终请求，包括工具定义和预留输出空间。超过总窗口或工具结果额度时，先将较长的工具正文替换为存档编号，再按 `--context-drop-turns` 分批移出最早的可淘汰历史 Turn。若仍超限，则从当前 Turn 最早的完整工具步骤开始逐组移出，每组包含一次助手输出及其全部工具回包。每移出一组即复核，满足额度就停止。
+每次发送前，Core 检查最终消息、工具定义和预留输出空间。默认用最近一次有用量的响应校准估算：旧输入以上报的输入 Token 为基准，新增或移出部分按文字单位和实测比例调整，上次助手输出仍在请求中时采用其上报的输出 Token。首次请求或缺少样本时，按文字、标点和消息结构估算。Go 宿主也可显式注入模型分词器。
+
+超过总窗口或工具结果额度时，只允许将当前步骤新产生、尚未发给模型的工具结果转为存档编号。原样发送过的正文继续原样展示，以编号发送过的消息继续展示同一编号。映射随模型响应保存，审批续跑、下一 Turn 和重启加载历史时沿用。若仍超限，按 `--context-drop-turns` 分批移出最早的可淘汰历史 Turn，再从当前 Turn 最早的完整工具步骤开始逐组移出，每组包含一次助手输出及其全部回包。
+
+默认宿主在 `data/sessions.db` 的 `inference_log` 表中记录每次推理，和响应记录共用一次写入事务。按会话、Agent、Turn 和步骤查看上报用量及缓存命中率：
+
+```sql
+SELECT session_id, agent_id, turn_id,
+       json_extract(metrics_json, '$.step') AS step,
+       json_extract(metrics_json, '$.usage.prompt_tokens') AS input_tokens,
+       json_extract(metrics_json, '$.usage.completion_tokens') AS output_tokens,
+       json_extract(metrics_json, '$.usage.cached_tokens') AS cached_tokens,
+       round(100 * json_extract(metrics_json, '$.cache_hit_rate'), 2) AS hit_percent
+FROM inference_log ORDER BY rowid DESC LIMIT 20;
+```
+
+命中率等于缓存命中输入 Token 除以全部输入 Token。供应商未报告缓存信息时显示 NULL，明确报告零命中时显示 0%。Turn 总命中率按输入 Token 加权，任一步缺少缓存用量时为 NULL。缓存命中数已包含在输入量内。
 
 窗口回收保留当前 Turn 的所有用户输入、系统指令、固定消息所在的整组以及最近一次工具调用及其回包。即使关闭旧轮淘汰，仍可回收本轮较早步骤。受保护内容本身超限时，Core 在发送请求前返回 `contextproc.ErrContextLimit`。这一流程无需配置 Hook，移出的原始消息仍可通过 Env 0 查询。
 

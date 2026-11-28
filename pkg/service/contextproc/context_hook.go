@@ -22,7 +22,7 @@ func (p *processor) manageContext(scope *kernel.RunContext, req AssembleRequest,
 	if !scope.HasHooks(kernel.HookManageContext) {
 		return messages, nil
 	}
-	input := ContextInput{Messages: copyutil.Clone(messages), Tools: copyutil.Clone(req.Tools), ContextWindow: p.opts.ContextWindow, MaxOutputTokens: req.MaxOutputTokens, EstimatedInputTokens: p.opts.Estimator.Estimate(messages, req.Tools)}
+	input := ContextInput{Messages: copyutil.Clone(messages), Tools: copyutil.Clone(req.Tools), ContextWindow: p.opts.ContextWindow, MaxOutputTokens: req.MaxOutputTokens, EstimatedInputTokens: p.estimator(messages).Estimate(messages, req.Tools)}
 	result := scope.RunHooks(kernel.HookManageContext, input)
 	switch result.Action {
 	case kernel.HookContinue:

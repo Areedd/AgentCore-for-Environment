@@ -2,18 +2,22 @@ package host
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	ct "github.com/Areedd/AgentCore-for-Environment/internal/testutil/controltest"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/control/turn"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/ephemeral"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/model"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/service/contextproc"
 )
 
 type testHost struct {
@@ -170,6 +174,91 @@ func TestSessionDemoInterruptBatchAndRestart(t *testing.T) {
 		t.Fatal("restart did not restore the durable transcript/generation")
 	}
 	eventMessages(t, h2.history(t, "s"))
+}
+
+func TestInferenceLogAndResultViewSurviveApprovalAndRestart(t *testing.T) {
+	opts := DefaultOptions()
+	opts.DataDir = t.TempDir()
+	opts.Config.MaxToolResultContextTokens = 180
+	text := strings.Repeat("资料", 200)
+	step := 0
+	var id string
+	var prompts, hits int64
+	provider := ct.Model(func(_ *kernel.RunContext, req model.ChatRequest) (*model.ChatResponse, error) {
+		step++
+		if step == 5 {
+			return nil, errors.New("no usage returned")
+		}
+		resp := ct.Finish("done")
+		if step == 1 {
+			resp = ct.Reply("", ct.Call("echo", "demo.echo", `{"text":"`+text+`"}`))
+		} else {
+			obs := ct.Observations(req.Messages)
+			if len(obs) == 0 || obs[0].Result == nil || obs[0].Content != obs[0].Result.ID || (id != "" && obs[0].Content != id) {
+				t.Error("archived result changed after first presentation")
+			} else {
+				id = obs[0].Content
+			}
+			if step == 2 {
+				resp = ct.Reply("", ct.Call("approval", "demo.confirm", "{}"))
+			}
+		}
+		prompt := contextproc.InputUnits(req.Messages, req.Tools)
+		resp.Usage = kernel.Usage{PromptTokens: prompt, CompletionTokens: 12}
+		if step <= 3 {
+			cached := prompt / 2
+			if step == 1 {
+				cached = 0
+			}
+			resp.Usage.CachedTokens = &cached
+			prompts += prompt
+			hits += cached
+		}
+		return resp, nil
+	})
+	h := openHost(t, opts, Dependencies{Model: provider})
+	frames := h.subscribe(t, "s")
+	h.input(t, "s", "first")
+	f := waitFrame(t, frames, "approval_required", "")
+	h.send(t, "s", gateway.Event{Kind: gateway.EventApprove, Approval: &kernel.ApprovalDecision{Source: f.Approval.Source, CallIDs: []string{f.Approval.Calls[0].CallID}, Approved: true}})
+	waitFrame(t, frames, "completed", "done")
+	history := h.history(t, "s")
+	recordedRef := false
+	for _, m := range eventMessages(t, history) {
+		if m.Name == "demo.echo" && !strings.Contains(m.Content, text) {
+			t.Error("original tool history changed")
+		}
+		if m.Inference != nil && m.Inference.Step == 2 {
+			for _, ref := range m.Inference.ResultRefs {
+				recordedRef = ref.ID == id
+			}
+		}
+	}
+	if !recordedRef {
+		t.Fatal("model result reference was not saved with response")
+	}
+	var metrics turn.Metrics
+	if err := json.Unmarshal(history[len(history)-1].Payload, &metrics); err != nil || metrics.CacheHitRate == nil || *metrics.CacheHitRate != float64(hits)/float64(prompts) {
+		t.Fatal(metrics, err)
+	}
+	h.stop(t)
+	opts.Config.MaxToolResultContextTokens = 16000
+	h = openHost(t, opts, Dependencies{Model: provider})
+	frames = h.subscribe(t, "s")
+	h.input(t, "s", "next")
+	waitFrame(t, frames, "completed", "done")
+	h.input(t, "s", "fail")
+	waitFrame(t, frames, "interrupted", "no usage returned")
+	db, err := sql.Open("sqlite", filepath.Join(opts.DataDir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var total, known, zero int
+	err = db.QueryRow(`SELECT count(*),count(json_extract(metrics_json,'$.cache_hit_rate')),sum(json_extract(metrics_json,'$.cache_hit_rate')=0) FROM inference_log WHERE session_id='s'`).Scan(&total, &known, &zero)
+	if err != nil || total != 5 || known != 3 || zero != 1 {
+		t.Fatal(total, known, zero, err)
+	}
 }
 
 func TestSessionApprovalAndStaleDecision(t *testing.T) {

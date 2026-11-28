@@ -55,7 +55,7 @@ func TestWindowSpillsThenDropsWholeTurnsInConfiguredBatches(t *testing.T) {
 		{ID: "request", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "current-call", Name: "db.read"}}},
 		{ID: "long", Role: kernel.RoleTool, ToolCallID: "current-call", Content: strings.Repeat("z", 2000)},
 	}
-	p, err := New(Options{ContextWindow: 650, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
+	p, err := New(Options{Estimator: ByteEstimator{}, ContextWindow: 650, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestWindowSpillsThenDropsWholeTurnsInConfiguredBatches(t *testing.T) {
 	if err != nil || len(candidate) != 9 || len(candidate[8].Content) != 2000 {
 		t.Fatalf("invalid candidate: %d messages, %v", len(candidate), err)
 	}
-	larger, err := New(Options{ContextWindow: 1500, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
+	larger, err := New(Options{Estimator: ByteEstimator{}, ContextWindow: 1500, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,12 +119,12 @@ func TestCurrentTurnStepsAreEvictedAsCompleteGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.History.PendingEvents = []storage.PendingEvent{{TurnID: 7, Kind: storage.EventUserMessage, Payload: old}}
-	p, _ := New(Options{ContextWindow: 1000, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
+	p, _ := New(Options{Estimator: ByteEstimator{}, ContextWindow: 1000, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
 	out, err := p.Assemble(scope, req)
 	if err != nil || len(out.Messages) != len(local)+1 || out.Messages[1].ID != "user" {
 		t.Fatalf("expected old turn to be removed first: %v, %v", out.Messages, err)
 	}
-	p, _ = New(Options{ContextWindow: 360, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
+	p, _ = New(Options{Estimator: ByteEstimator{}, ContextWindow: 360, ToolResultTokenLimit: 500, DropOldTurns: 1, Results: results})
 	check := func(ms []kernel.Message, ids ...string) {
 		t.Helper()
 		var got []string
@@ -195,7 +195,7 @@ func TestCurrentTurnEvictsOnlyEnoughUnpinnedSteps(t *testing.T) {
 				want = append(want, m)
 			}
 		}
-		p, _ := New(Options{ContextWindow: ByteEstimator{}.Estimate(want, nil), ToolResultTokenLimit: 1000, Results: results})
+		p, _ := New(Options{Estimator: ByteEstimator{}, ContextWindow: ByteEstimator{}.Estimate(want, nil), ToolResultTokenLimit: 1000, Results: results})
 		out, err := p.Assemble(scope, req)
 		if err != nil || !slices.EqualFunc(out.Messages, want, func(a, b kernel.Message) bool { return a.ID == b.ID }) {
 			t.Fatalf("expected to remove only %s, got %v, %v", drop, out.Messages, err)
@@ -205,7 +205,7 @@ func TestCurrentTurnEvictsOnlyEnoughUnpinnedSteps(t *testing.T) {
 
 func TestAggregateSpillPreservesHistoryPairsAndReusesIDs(t *testing.T) {
 	scope, results := contextFixture(t)
-	p, _ := New(Options{SystemPrompt: "stable", ContextWindow: 10000, ToolResultTokenLimit: 500, Results: results})
+	p, _ := New(Options{Estimator: ByteEstimator{}, SystemPrompt: "stable", ContextWindow: 10000, ToolResultTokenLimit: 500, Results: results})
 	ms := []kernel.Message{{ID: "a", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "c1", Name: "db.one"}, {ID: "c2", Name: "db.two"}}}, {ID: "m1", Role: kernel.RoleTool, ToolCallID: "c1", Content: strings.Repeat("a", 1500)}, {ID: "m2", Role: kernel.RoleTool, ToolCallID: "c2", Content: strings.Repeat("b", 1500)}}
 	req := AssembleRequest{History: ephemeral.HistorySnapshot{SessionID: "s"}, LocalBuffer: ms, MaxOutputTokens: 100}
 	out, err := p.Assemble(scope, req)
@@ -237,7 +237,7 @@ func TestAggregateSpillPreservesHistoryPairsAndReusesIDs(t *testing.T) {
 }
 func TestContextCountsToolsOutputAndRetainsUnpersistedMessages(t *testing.T) {
 	scope, results := contextFixture(t)
-	p, _ := New(Options{SystemPrompt: "system", ContextWindow: 300, ToolResultTokenLimit: 100, Results: results})
+	p, _ := New(Options{Estimator: ByteEstimator{}, SystemPrompt: "system", ContextWindow: 300, ToolResultTokenLimit: 100, Results: results})
 	raw, _ := json.Marshal(kernel.Message{ID: "interrupted", Role: kernel.RoleUser, Content: "retained"})
 	req := AssembleRequest{History: ephemeral.HistorySnapshot{SessionID: "s", PendingEvents: []storage.PendingEvent{{Kind: storage.EventUserMessage, Payload: raw}}}}
 	out, err := p.Assemble(scope, req)
@@ -254,7 +254,7 @@ func TestContextCountsToolsOutputAndRetainsUnpersistedMessages(t *testing.T) {
 // 超限输入先交给上层；调整后的输入仍须通过窗口检查，原始历史必须保留。
 func TestContextHookBeforeWindowCheck(t *testing.T) {
 	scope, results := contextFixture(t)
-	p, err := New(Options{SystemPrompt: "system", ContextWindow: 300, ToolResultTokenLimit: 200, Results: results})
+	p, err := New(Options{Estimator: ByteEstimator{}, SystemPrompt: "system", ContextWindow: 300, ToolResultTokenLimit: 200, Results: results})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestContextHookBeforeWindowCheck(t *testing.T) {
 // 旧库中的摘要事件只作为历史元数据保留；原始消息始终可供新策略读取。
 func TestLegacySummaryDoesNotHideOriginalMessages(t *testing.T) {
 	scope, results := contextFixture(t)
-	p, err := New(Options{ContextWindow: 1000, ToolResultTokenLimit: 500, Results: results})
+	p, err := New(Options{Estimator: ByteEstimator{}, ContextWindow: 1000, ToolResultTokenLimit: 500, Results: results})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,5 +311,42 @@ func TestContextHookCannotSplitToolPairOrDiscardInstructions(t *testing.T) {
 	}
 	if err := validateContext(msgs, msgs[:1], []string{"result"}); err == nil {
 		t.Fatal("pinned result removed")
+	}
+}
+
+func TestWindowOnlySpillsFreshResults(t *testing.T) {
+	scope, results := contextFixture(t)
+	p, _ := New(Options{ContextWindow: 10000, ToolResultTokenLimit: 1000, Results: results, Estimator: ByteEstimator{}})
+	req := AssembleRequest{Cache: &CandidateCache{}, LocalBuffer: []kernel.Message{
+		{ID: "first", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "a"}}},
+		{ID: "old", Role: kernel.RoleTool, ToolCallID: "a", Content: strings.Repeat("old", 280)},
+	}}
+	first, err := p.Assemble(scope, req)
+	if err != nil || first.Messages[2].Result != nil {
+		t.Fatal(first, err)
+	}
+	req.LocalBuffer = append(req.LocalBuffer, kernel.Message{ID: "second", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "b"}}}, kernel.Message{ID: "new", Role: kernel.RoleTool, ToolCallID: "b", Content: strings.Repeat("new", 90)})
+	second, err := p.Assemble(scope, req)
+	if err != nil || second.Messages[2].Content != req.LocalBuffer[1].Content || second.Messages[4].Result == nil || len(second.ResultRefs) != 1 {
+		t.Fatal(second, err)
+	}
+}
+
+func TestWindowCalibratesFromReportedInputAndOutput(t *testing.T) {
+	base := []kernel.Message{{Role: kernel.RoleSystem, Content: "系统提示"}}
+	tools := []kernel.ToolDefinition{{Name: "local.read"}}
+	old := InputUnits(base, tools)
+	answer := kernel.Message{ID: "reply", Role: kernel.RoleAssistant, Content: "实际回答", Inference: &kernel.InferenceRecord{InputUnits: old, Usage: &kernel.Usage{PromptTokens: 2 * old, CompletionTokens: 13}}}
+	msgs := append(base, answer)
+	e := (&processor{}).estimator(msgs)
+	if got := e.Estimate(msgs, tools); got != 2*old+13 {
+		t.Fatal(got)
+	}
+	next := kernel.Message{Role: kernel.RoleTool, Content: "增加的观测"}
+	if got := e.Estimate(append(msgs, next), tools); got != 2*(old+messageUnits(next))+13 {
+		t.Fatal(got)
+	}
+	if got := e.Estimate([]kernel.Message{next}, nil); got != 2*messageUnits(next) {
+		t.Fatal(got)
 	}
 }

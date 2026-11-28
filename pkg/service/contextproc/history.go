@@ -14,13 +14,15 @@ import (
 
 // CandidateCache 属于单个 Turn，保存追加的原始消息及上一步窗口处理留下的视图。
 type CandidateCache struct {
-	scope      *kernel.RunContext
-	messages   []kernel.Message
-	byID       map[string]int
-	localCount int
-	hiddenTurn map[string]uint64
-	hiddenStep map[string]string
-	shortened  map[string]kernel.Message
+	scope        *kernel.RunContext
+	messages     []kernel.Message
+	byID         map[string]int
+	localCount   int
+	historyCount int
+	fittedCount  int
+	hiddenTurn   map[string]uint64
+	hiddenStep   map[string]string
+	shortened    map[string]kernel.ResultRef
 }
 
 func (req AssembleRequest) checkScope(scope *kernel.RunContext) error {
@@ -39,33 +41,19 @@ func (req AssembleRequest) checkScope(scope *kernel.RunContext) error {
 	return nil
 }
 
-func (c *CandidateCache) rememberResult(original, short kernel.Message) {
-	if c == nil {
-		return
-	}
-	index, ok := c.byID[original.ID]
-	if !ok || !reflect.DeepEqual(c.messages[index], original) {
-		return
-	}
-	if c.shortened == nil {
-		c.shortened = make(map[string]kernel.Message)
-	}
-	c.shortened[original.ID] = copyutil.Clone(short)
-}
-
 func (c *CandidateCache) collect(history ephemeral.HistorySnapshot, local []kernel.Message) ([]kernel.Message, error) {
-	if c == nil {
-		return ephemeral.Messages(history, local)
-	}
 	if c.byID == nil {
 		ms, err := ephemeral.Messages(history, nil)
 		if err != nil {
 			return nil, err
 		}
 		c.messages = ms
+		c.shortened = make(map[string]kernel.ResultRef)
+		c.historyCount = len(ms)
 		c.byID = make(map[string]int, len(ms))
 		for i, m := range ms {
 			c.byID[m.ID] = i
+			c.restoreRefs(m)
 		}
 	}
 	if len(local) < c.localCount {
@@ -83,9 +71,19 @@ func (c *CandidateCache) collect(history ephemeral.HistorySnapshot, local []kern
 		}
 		c.byID[m.ID] = len(c.messages)
 		c.messages = append(c.messages, copyutil.Clone(m))
+		c.restoreRefs(m)
 	}
 	c.localCount = len(local)
 	return c.messages, nil
+}
+
+func (c *CandidateCache) restoreRefs(m kernel.Message) {
+	if m.Role != kernel.RoleAssistant || m.Inference == nil || len(m.Inference.ResultRefs) == 0 {
+		return
+	}
+	for id, ref := range m.Inference.ResultRefs {
+		c.shortened[id] = ref
+	}
 }
 
 // 仅历史事件携带可信的 TurnID。Hook 新增消息和当前缓冲中的消息都不能推定为旧轮次。

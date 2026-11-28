@@ -19,6 +19,8 @@ const (
 )
 
 type Message struct {
+	// Inference 属于 Core 日志；模型适配器不将它编码为提示词。
+	Inference *InferenceRecord `json:"inference,omitempty"`
 	// 由 Core 在写入缓冲区前分配。适配器向供应商发送请求时省略 Core 私有元数据，并在有界 Content 中呈现结果引用。
 	ID         string     `json:"id"`
 	Result     *ResultRef `json:"result,omitempty"`
@@ -78,6 +80,24 @@ type ToolObservation struct {
 }
 
 type Usage struct {
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	CachedTokens     *int64 `json:"cached_tokens,omitempty"`
+}
+
+func (u Usage) CacheHitRate() *float64 {
+	if u.CachedTokens == nil || u.PromptTokens <= 0 || *u.CachedTokens < 0 || *u.CachedTokens > u.PromptTokens {
+		return nil
+	}
+	ratio := float64(*u.CachedTokens) / float64(u.PromptTokens)
+	return &ratio
+}
+
+// InferenceRecord 随对应助手响应保存；请求失败时随收尾说明保存。百分比用 0 到 1 的比值表示。
+type InferenceRecord struct {
+	Step         int64                `json:"step"`
+	Usage        *Usage               `json:"usage"`
+	CacheHitRate *float64             `json:"cache_hit_rate"`
+	InputUnits   int64                `json:"input_units"`
+	ResultRefs   map[string]ResultRef `json:"result_refs,omitempty"`
 }

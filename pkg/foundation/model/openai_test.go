@@ -58,7 +58,7 @@ func TestSSEWireMappingInterleavedToolsAndUsage(t *testing.T) {
 		for _, event := range []string{
 			`{"choices":[{"index":0,"delta":{"content":"hi","tool_calls":[{"index":1,"id":"b","function":{"name":"db.b","arguments":"{\"b\":"}}]}}]}`,
 			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"db.a","arguments":"{}"}},{"index":1,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}`,
-			`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}`,
+			`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":6}}}`,
 			`[DONE]`} {
 			for original, alias := range aliases {
 				event = strings.ReplaceAll(event, original, alias)
@@ -83,6 +83,9 @@ func TestSSEWireMappingInterleavedToolsAndUsage(t *testing.T) {
 	}
 	if scope.Budget.Snapshot().ConsumedTokens != 0 {
 		t.Fatal("adapter double charged usage")
+	}
+	if rate := response.Usage.CacheHitRate(); rate == nil || *rate != 0.6 {
+		t.Fatalf("missing provider cache usage: %+v", response.Usage)
 	}
 }
 func TestDisconnectRetainsReportedUsage(t *testing.T) {

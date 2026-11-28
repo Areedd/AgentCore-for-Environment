@@ -33,6 +33,11 @@ type ResultList struct {
 	NextCursor string
 }
 
+// ResultMessageIndex 是存档的可选索引，用于按原消息 ID 恢复旧会话展示过的编号。
+type ResultMessageIndex interface {
+	MessageResult(scope kernel.ScopeMetadata, messageID string) (kernel.ResultRef, bool)
+}
+
 // 偏移量按模型可读内容的存储字节计数。返回有效 UTF-8 和准确的 NextOffset，使客户端可从该位置连续读取。
 type ResultPage struct {
 	Result     kernel.ResultRef

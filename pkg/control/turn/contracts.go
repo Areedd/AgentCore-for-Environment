@@ -64,9 +64,10 @@ type ResumeRequest struct {
 }
 
 type Metrics struct {
-	Steps    int64
-	Usage    kernel.Usage
-	Duration time.Duration
+	Steps        int64
+	Usage        kernel.Usage
+	CacheHitRate *float64 `json:"cache_hit_rate"`
+	Duration     time.Duration
 }
 
 // Result 是执行结束时一次性移交的不可变结果。Completed（含 ErrMaxSteps）携带满足协议配对要求的完整记录。

@@ -58,8 +58,18 @@ ON CONFLICT(session_id,agent_id,message_id) DO UPDATE SET turn_id=excluded.turn_
 		if err != nil {
 			return err
 		}
-		if _, err = stmt.ExecContext(ctx, session, r.AgentID, r.Message.ID, strconv.FormatUint(r.TurnID, 10), r.Position, raw); err != nil {
+		turnID := strconv.FormatUint(r.TurnID, 10)
+		if _, err = stmt.ExecContext(ctx, session, r.AgentID, r.Message.ID, turnID, r.Position, raw); err != nil {
 			return err
+		}
+		if r.Message.Role == kernel.RoleAssistant && r.Message.Inference != nil {
+			record, err := json.Marshal(r.Message.Inference)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO inference_log(session_id,agent_id,message_id,turn_id,metrics_json) VALUES(?,?,?,?,?) ON CONFLICT(session_id,agent_id,message_id) DO NOTHING`, session, r.AgentID, r.Message.ID, turnID, record); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

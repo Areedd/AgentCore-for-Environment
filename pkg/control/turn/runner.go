@@ -59,29 +59,30 @@ func notice(text string) kernel.Message {
 }
 
 type execution struct {
-	recorder     *toolRecorder
-	savedPrefix  int
-	r            *runner
-	ctx          *kernel.RunContext
-	buffer       ephemeral.TurnBuffer
-	base         storage.StateView
-	state        storage.StateView
-	owned        []storage.StateView
-	history      ephemeral.HistorySnapshot
-	router       toolrouter.ToolRouter
-	async        *AsyncQueue
-	asyncOffered bool
-	model        model.ModelProvider
-	processor    contextproc.Processor
-	candidates   contextproc.CandidateCache
-	tools        []kernel.ToolDefinition
-	grants       []string
-	limit, steps int64
-	usage        kernel.Usage
-	start        time.Time
-	decisions    []kernel.ApprovalDecision
-	slots        []toolSlot
-	resumeRef    kernel.CheckpointRef
+	recorder         *toolRecorder
+	savedPrefix      int
+	r                *runner
+	ctx              *kernel.RunContext
+	buffer           ephemeral.TurnBuffer
+	base             storage.StateView
+	state            storage.StateView
+	owned            []storage.StateView
+	history          ephemeral.HistorySnapshot
+	router           toolrouter.ToolRouter
+	async            *AsyncQueue
+	asyncOffered     bool
+	model            model.ModelProvider
+	processor        contextproc.Processor
+	candidates       contextproc.CandidateCache
+	tools            []kernel.ToolDefinition
+	grants           []string
+	limit, steps     int64
+	usage            kernel.Usage
+	pendingInference *kernel.InferenceRecord
+	start            time.Time
+	decisions        []kernel.ApprovalDecision
+	slots            []toolSlot
+	resumeRef        kernel.CheckpointRef
 }
 
 func (r *runner) execution(ctx *kernel.RunContext, state storage.StateView, history ephemeral.HistorySnapshot, limit int64, async *AsyncQueue) (*execution, error) {
@@ -171,6 +172,7 @@ func (r *runner) Run(ctx *kernel.RunContext, req Request) (result Result) {
 		return e.abort(storage.ErrForbidden)
 	}
 	input := copyutil.Clone(req.Input)
+	input.Inference = nil
 	if input.Role == "" {
 		input.Role = kernel.RoleUser
 	}
@@ -196,6 +198,7 @@ func (e *execution) publish(kind, content string) {
 func (e *execution) result(state State, err error, final string) Result {
 	m := e.ctx.Metadata()
 	r := Result{SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, State: state, Err: err, FinalText: final, BaseStateRevision: e.base.BaseRevision(), Transcript: e.buffer.Snapshot(), Metrics: Metrics{Steps: e.steps, Usage: e.usage, Duration: time.Since(e.start)}}
+	r.Metrics.CacheHitRate = e.usage.CacheHitRate()
 	if state == Completed {
 		r.Mutations = e.buffer.PendingMutations()
 	}
@@ -209,7 +212,15 @@ func (e *execution) abort(err error) Result {
 	e.buffer.Discard()
 	e.buffer.Append(messages...)
 	e.appendDecisions()
-	e.buffer.Append(notice("Turn stopped: " + err.Error() + ". Uncommitted memory, plan, preferences and context changes were discarded; external operations were not rolled back."))
+	n := notice("Turn stopped: " + err.Error() + ". Uncommitted memory, plan, preferences and context changes were discarded; external operations were not rolled back.")
+	n.Inference = e.pendingInference
+	e.buffer.Append(n)
+	if n.Inference != nil {
+		e.pendingInference = nil
+		if saveErr := e.saveResponse(); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
+	}
 	return e.result(Aborted, err, "")
 }
 func (e *execution) charge(usage kernel.Usage) error {
@@ -224,6 +235,15 @@ func (e *execution) charge(usage kernel.Usage) error {
 	}
 	e.usage.PromptTokens = add(e.usage.PromptTokens, usage.PromptTokens)
 	e.usage.CompletionTokens = add(e.usage.CompletionTokens, usage.CompletionTokens)
+	if usage.CacheHitRate() == nil {
+		e.usage.CachedTokens = nil
+	} else if e.steps == 1 || e.usage.CachedTokens != nil {
+		cached := *usage.CachedTokens
+		if e.usage.CachedTokens != nil {
+			cached = add(*e.usage.CachedTokens, cached)
+		}
+		e.usage.CachedTokens = &cached
+	}
 	if usage.PromptTokens <= math.MaxInt64-usage.CompletionTokens {
 		return e.ctx.Budget.ConsumeTokens(usage.PromptTokens + usage.CompletionTokens)
 	}
@@ -307,6 +327,8 @@ func (e *execution) loop() Result {
 			return e.abort(err)
 		}
 		e.steps++
+		record := &kernel.InferenceRecord{Step: e.steps, InputUnits: contextproc.InputUnits(input.Messages, request.Tools), ResultRefs: input.ResultRefs}
+		e.pendingInference = record
 		e.buffer.ResetStream()
 		var streaming atomic.Bool
 		streaming.Store(true)
@@ -322,6 +344,13 @@ func (e *execution) loop() Result {
 		var chargeErr error
 		if response != nil {
 			chargeErr = e.charge(response.Usage)
+			if response.Usage.PromptTokens > 0 || response.Usage.CompletionTokens > 0 || response.Usage.CachedTokens != nil {
+				u := response.Usage
+				record.Usage = &u
+				record.CacheHitRate = u.CacheHitRate()
+			}
+		} else {
+			e.usage.CachedTokens = nil
 		}
 		if modelErr != nil {
 			return e.abort(modelErr)
@@ -342,7 +371,9 @@ func (e *execution) loop() Result {
 			}
 			seen[call.ID] = true
 		}
+		message.Inference = record
 		e.buffer.Append(message)
+		e.pendingInference = nil
 		if err := e.saveResponse(); err != nil {
 			return e.abort(err)
 		}

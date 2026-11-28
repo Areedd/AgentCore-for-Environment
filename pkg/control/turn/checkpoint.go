@@ -206,6 +206,7 @@ func (r *runner) Resume(ctx *kernel.RunContext, req ResumeRequest) (result Resul
 func InterruptCheckpoint(cp storage.Checkpoint, cause error) Result {
 	slots, _ := checkpointSlots(cp)
 	r := Result{SessionID: cp.Ref.SessionID, TurnID: cp.Ref.TurnID, AgentID: cp.Ref.AgentID, BaseStateRevision: cp.BaseStateRevision, State: Aborted, Transcript: seal(copyutil.Clone(cp.LocalTranscript), slots), Metrics: Metrics{Steps: int64(cp.Ref.Step), Usage: cp.Usage}}
+	r.Metrics.CacheHitRate = cp.Usage.CacheHitRate()
 	for _, d := range cp.Decisions {
 		raw, _ := json.Marshal(d)
 		r.Transcript = append(r.Transcript, notice("User approval decision: "+string(raw)))

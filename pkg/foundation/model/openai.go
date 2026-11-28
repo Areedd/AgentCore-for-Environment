@@ -139,6 +139,9 @@ type wireEvent struct {
 	Usage *struct {
 		Prompt     int64 `json:"prompt_tokens"`
 		Completion int64 `json:"completion_tokens"`
+		Details    struct {
+			Cached *int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
@@ -267,7 +270,11 @@ func (p *openAI) StreamChat(scope *kernel.RunContext, req ChatRequest, onDelta f
 			if e.Usage.Prompt < 0 || e.Usage.Completion < 0 {
 				return false, errors.New("negative model usage")
 			}
-			response.Usage = kernel.Usage{PromptTokens: e.Usage.Prompt, CompletionTokens: e.Usage.Completion}
+			cached := e.Usage.Details.Cached
+			if cached != nil && (*cached < 0 || *cached > e.Usage.Prompt) {
+				cached = nil
+			}
+			response.Usage = kernel.Usage{PromptTokens: e.Usage.Prompt, CompletionTokens: e.Usage.Completion, CachedTokens: cached}
 			if onDelta != nil {
 				u := response.Usage
 				onDelta(StreamDelta{Usage: &u})

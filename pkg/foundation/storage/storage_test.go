@@ -220,6 +220,9 @@ func TestFileResultsDurabilityPagesSearchAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got, ok := reopened.MessageResult(scope, "m"); !ok || got != ref {
+		t.Fatal("archived presentation lost on reopen", got)
+	}
 	var out strings.Builder
 	offset := int64(0)
 	for {
@@ -243,6 +246,9 @@ func TestFileResultsDurabilityPagesSearchAndPermissions(t *testing.T) {
 		t.Fatal("invalid utf8 offset accepted")
 	}
 	scope.AgentID = "b"
+	if _, ok := reopened.MessageResult(scope, "m"); ok {
+		t.Fatal("cross-agent presentation lookup")
+	}
 	if _, err = s.Read(ctx, scope, ref.ID, 0, 4); !errors.Is(err, ErrNotFound) {
 		t.Fatal("cross-agent result")
 	}

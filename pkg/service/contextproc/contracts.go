@@ -23,10 +23,12 @@ type AssembledContext struct {
 	Messages             []kernel.Message
 	EstimatedInputTokens int64
 	ArchivedResults      []kernel.ResultRef
+	// ResultRefs 只含本次首次以编号展示的工具消息；随本次推理记录持久化。
+	ResultRefs map[string]kernel.ResultRef
 }
 
 // Processor 不提供 EventLog 写入接口。Assemble 根据已校验的上下文选择组装稳定指令、历史及本轮消息。动态记忆、状态和环境列表通过 Env 0 按需读取，不注入指令前缀。
-// 工具结果正文总量超限时先存档，再在模型输入中用结果编号替换正文。保留原始历史及工具调用配对，读取结果页时复用原引用。
+// 工具结果累计超限时只能转存本步骤尚未发送的正文。后续请求重用首次发送的表示，保留原始历史及工具调用配对。
 // 预算估算须同时计算工具定义和消息，并为模型输出留出空间。待写及本轮消息仍可按 ID 访问，自动转存无需立即写入 EventLog。
 type Processor interface {
 	// Prepare 组装候选消息并执行上下文 Hook；FitWindow 在所有请求 Hook 结束后统一控制窗口。
@@ -49,5 +51,6 @@ type Options struct {
 	ToolResultTokenLimit int64
 	Results              storage.ResultStore
 
+	// Estimator 可指定分词器；缺省使用最近一次供应商上报的输入和输出用量校准。
 	Estimator TokenEstimator
 }

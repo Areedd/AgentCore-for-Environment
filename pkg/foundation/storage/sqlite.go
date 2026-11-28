@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, seq INTEGER NOT
 CREATE TABLE IF NOT EXISTS events(session_id TEXT NOT NULL, seq INTEGER NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json BLOB NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(session_id,seq));
 CREATE TABLE IF NOT EXISTS checkpoints(ref TEXT PRIMARY KEY, status TEXT NOT NULL, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS tool_progress(session_id TEXT NOT NULL,agent_id TEXT NOT NULL,message_id TEXT NOT NULL,turn_id TEXT NOT NULL,position INTEGER NOT NULL,message BLOB NOT NULL,PRIMARY KEY(session_id,agent_id,message_id));
+CREATE TABLE IF NOT EXISTS inference_log(session_id TEXT NOT NULL,agent_id TEXT NOT NULL,message_id TEXT NOT NULL,turn_id TEXT NOT NULL,metrics_json BLOB NOT NULL,PRIMARY KEY(session_id,agent_id,message_id));
 CREATE INDEX IF NOT EXISTS tool_progress_turn ON tool_progress(session_id,turn_id);`)
 	if err != nil {
 		db.Close()
