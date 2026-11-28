@@ -37,8 +37,8 @@ func returnedAgent(messages []kernel.Message) string {
 }
 
 func TestRetainedChildThroughHostAndRestart(t *testing.T) {
-	for _, retention := range []string{"turn", "session"} {
-		t.Run(retention, func(t *testing.T) {
+	for _, tc := range []struct{ name, retention string }{{"default", ""}, {"legacy-turn", "turn"}, {"legacy-session", "session"}} {
+		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultOptions()
 			opts.DataDir = t.TempDir()
 			opts.Config.TurnBudget.MaxSteps = 20
@@ -73,7 +73,7 @@ func TestRetainedChildThroughHostAndRestart(t *testing.T) {
 				if len(observations) == 0 {
 					switch input {
 					case "start":
-						return ct.Reply("", assign("first", "investigate", retention, "", "core.get_status")), nil
+						return ct.Reply("", assign("first", "investigate", tc.retention, "", "core.get_status")), nil
 					case "continue":
 						if id == "" {
 							return ct.Finish("missing handle in restored parent history"), nil
@@ -114,13 +114,7 @@ func TestRetainedChildThroughHostAndRestart(t *testing.T) {
 			}
 			frames = h.subscribe(t, "s")
 			h.input(t, "s", "continue")
-			want := "accepted 0"
-			wantCalls := int32(3)
-			if retention == "session" {
-				want = "accepted 1"
-				wantCalls++
-			}
-			if f := waitFrame(t, frames, "completed", ""); f.Content != want || childCalls.Load() != wantCalls {
+			if f := waitFrame(t, frames, "completed", ""); f.Content != "accepted 1" || childCalls.Load() != 4 {
 				t.Fatalf("restart: %s, child calls %d", f.Content, childCalls.Load())
 			}
 		})
@@ -156,7 +150,7 @@ func TestRetainedChildApprovalAndParentRollback(t *testing.T) {
 		}
 		if len(obs) == 0 {
 			if input == "seed" {
-				return ct.Reply("", assign("create", input, "session", "")), nil
+				return ct.Reply("", assign("create", input, "", "")), nil
 			}
 			id := returnedAgent(req.Messages)
 			if id == "" {
@@ -191,5 +185,72 @@ func TestRetainedChildApprovalAndParentRollback(t *testing.T) {
 	h.input(t, "s", "verify")
 	if f := waitFrame(t, frames, "completed", ""); f.Content != "done" {
 		t.Fatal(f.Content)
+	}
+}
+
+// A parent that needs more information from the user can revisit the same
+// nested child after that child explicitly reported failure in an earlier turn.
+func TestContinueNestedChildAfterReportedFailure(t *testing.T) {
+	opts := DefaultOptions()
+	opts.DataDir = t.TempDir()
+	opts.Config.TurnBudget.MaxSteps = 20
+	provider := ct.Model(func(ctx *kernel.RunContext, req model.ChatRequest) (*model.ChatResponse, error) {
+		var input string
+		var obs []kernel.Message
+		for _, m := range req.Messages {
+			switch m.Role {
+			case kernel.RoleUser:
+				input, obs = m.Content, nil
+			case kernel.RoleTool:
+				obs = append(obs, m)
+			}
+		}
+		id := returnedAgent(req.Messages)
+		switch input {
+		case "first", "second":
+			if len(obs) == 0 {
+				return ct.Reply("", assign("middle", "delegate "+input, "", id, "core.delegate")), nil
+			}
+			if id == "" || (input == "first" && !strings.Contains(obs[0].Content, `"failed":true`)) || (input == "second" && !strings.Contains(obs[0].Content, "middle done")) {
+				return ct.Finish("missing middle"), nil
+			}
+			return ct.Finish("done"), nil
+		case "delegate first", "delegate second":
+			if len(obs) == 0 {
+				return ct.Reply("", assign("leaf", "investigate "+input, "", id)), nil
+			}
+			if id == "" {
+				return ct.Finish("missing leaf"), nil
+			}
+			if input == "delegate first" {
+				if !strings.Contains(obs[0].Content, `"failed":true`) {
+					t.Error("missing child failure flag")
+				}
+				return ct.Reply("", ct.Call("fail", "core.fail", `{"reason":"awaiting clarification"}`)), nil
+			}
+			if input == "delegate second" && !strings.Contains(obs[0].Content, `"summary":"`+id+`"`) {
+				t.Error("leaf identity changed")
+			}
+			return ct.Finish("middle done"), nil
+		case "investigate delegate first":
+			return ct.Reply("", ct.Call("fail", "core.fail", `{"reason":"need more details"}`)), nil
+		case "investigate delegate second":
+			if !slices.ContainsFunc(req.Messages, func(m kernel.Message) bool {
+				return m.Role == kernel.RoleUser && m.Content == "investigate delegate first"
+			}) {
+				t.Error("missing failed exchange in leaf history")
+			}
+			return ct.Finish(ctx.Metadata().AgentID), nil
+		default:
+			return ct.Finish("unexpected task"), nil
+		}
+	})
+	h := openHost(t, opts, Dependencies{Model: provider})
+	frames := h.subscribe(t, "nested")
+	for _, input := range []string{"first", "second"} {
+		h.input(t, "nested", input)
+		if f := waitFrame(t, frames, "completed", ""); f.Content != "done" {
+			t.Fatalf("%s: %s", input, f.Content)
+		}
 	}
 }

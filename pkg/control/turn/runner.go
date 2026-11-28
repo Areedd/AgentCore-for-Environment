@@ -201,9 +201,6 @@ func (e *execution) result(state State, err error, final string) Result {
 	r.Metrics.CacheHitRate = e.usage.CacheHitRate()
 	if state == Completed {
 		r.Mutations = e.buffer.PendingMutations()
-		if m.Kind == kernel.ScopeTurn {
-			r.Mutations = slices.DeleteFunc(r.Mutations, func(m kernel.StateMutation) bool { return m.Kind == kernel.MutationChildTurn })
-		}
 	}
 	return r
 }

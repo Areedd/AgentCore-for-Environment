@@ -15,10 +15,9 @@ type ChildHistory struct {
 	Selection     kernel.ContextSelection
 	Events        []PendingEvent
 	Revision      int64
-	Kind          kernel.MutationKind
 }
 
-// ChildHistoryReader is optional for custom StateViews using one-shot delegation.
+// ChildHistoryReader is the session-scoped storage capability required for delegation.
 type ChildHistoryReader interface {
 	ChildHistory(parentAgentID, childID string) (ChildHistory, error)
 }
@@ -40,10 +39,10 @@ func (v *stateView) appendChild(m kernel.StateMutation) error {
 		return ErrInvalid
 	}
 	old := v.data.Children[m.TargetID]
-	if old.Revision != m.ExpectedRevision || (old.Revision > 0 && (old.ParentAgentID != delta.ParentAgentID || old.Kind != m.Kind)) {
+	if old.Revision != m.ExpectedRevision || (old.Revision > 0 && old.ParentAgentID != delta.ParentAgentID) {
 		return ErrStateConflict
 	}
-	delta.Kind, delta.Revision = m.Kind, old.Revision+1
+	delta.Revision = old.Revision + 1
 	delta.Events = append(slices.Clip(old.Events), delta.Events...)
 	if v.data.Children == nil {
 		v.data.Children = make(map[string]ChildHistory)

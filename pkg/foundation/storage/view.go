@@ -151,7 +151,7 @@ func (v *stateView) apply(m kernel.StateMutation) error {
 	if m.CallID == "" || m.ExpectedRevision < 0 {
 		return ErrInvalid
 	}
-	if m.Kind == kernel.MutationChildTurn || m.Kind == kernel.MutationChildSession {
+	if m.Kind == kernel.MutationChildSession {
 		return v.appendChild(m)
 	}
 	if len(m.Value) > 64<<10 {

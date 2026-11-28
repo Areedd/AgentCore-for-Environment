@@ -75,7 +75,7 @@ type Metrics struct {
 // Suspended 表示检查点已落盘、执行器已返回。Approvals 包含本地及转交的审批请求，由主 Agent 询问用户。
 type Result struct {
 	BaseStateRevision int64
-	// 仅 Completed 将待处理变更交给会话提交。中断时丢弃，挂起时保存到 Checkpoint。
+	// Completed 移交本轮变更。子任务主动报告失败时仅保留后代对话。中断时丢弃，挂起时保存到 Checkpoint。
 	Mutations  []kernel.StateMutation
 	SessionID  string
 	TurnID     uint64

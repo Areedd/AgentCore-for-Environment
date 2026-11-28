@@ -12,8 +12,7 @@ const (
 	MutationPreferencePatch MutationKind = "preference_patch"
 	MutationPreferenceReset MutationKind = "preference_reset"
 	MutationContextUpdate   MutationKind = "context_update"
-	// 由编排器生成的私有对话增量。轮内增量只参与覆盖层与审批检查点。
-	MutationChildTurn    MutationKind = "child_turn"
+	// 编排器生成私有对话增量，由会话与父回合一起提交。
 	MutationChildSession MutationKind = "child_session"
 )
 

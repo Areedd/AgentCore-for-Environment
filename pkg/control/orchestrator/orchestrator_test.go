@@ -676,7 +676,7 @@ func TestChildContextIsPrivateAndDoesNotChangeParentSelection(t *testing.T) {
 		return ct.Finish("summary"), nil
 	}), orchestrator.Options{ChildCoreWriteTools: []string{"context_update"}}, nil)
 	result, _ := run(t, f)
-	if result.State != turn.Completed || len(result.Mutations) != 1 || result.Mutations[0].Kind != kernel.MutationContextUpdate {
+	if result.State != turn.Completed || len(result.Mutations) != 2 || result.Mutations[0].Kind != kernel.MutationContextUpdate || result.Mutations[1].Kind != kernel.MutationChildSession {
 		t.Fatalf("private context polluted parent: %+v", result)
 	}
 }

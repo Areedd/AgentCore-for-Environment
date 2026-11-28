@@ -104,7 +104,7 @@ func mutationTarget(m kernel.StateMutation) (string, error) {
 		return "preferences", nil
 	case kernel.MutationContextUpdate:
 		return "context", nil
-	case kernel.MutationChildTurn, kernel.MutationChildSession:
+	case kernel.MutationChildSession:
 		return "child/" + m.TargetID, nil
 	default:
 		return "", storage.ErrForbidden

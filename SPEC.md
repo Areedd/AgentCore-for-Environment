@@ -157,7 +157,7 @@ var (
    - `SessionHistory`：生命周期绑定 `ScopeSession`，由会话 Actor 单写，保存已加载的持久化历史与尚未落盘的历史，向上下文处理提供只读快照。用户中断不清空这份历史。
    - `TurnBuffer`：生命周期绑定 `ScopeTurn`，保存当前 Turn 的局部消息与流式聚合中间态。正常完成或中断时，将可保留记录整理为协议完整的快照并移交会话；移交完成后再回收对应缓冲，不能因 `Dispose` 丢失这些记录。
    - `TurnBuffer` 另有待提交变更区：工具仅返回变更提案，由 `TurnRunner` 在 `OBSERVING` 合并。中断时保留对话记录但丢弃变更区，并留下撤销说明；后续轮次保存这段历史时不能重新应用已丢弃的变更。
-   - 尚未形成合法消息的流式碎片不直接进入模型历史。子 Agent 的独立缓冲保持私有，父级通过摘要和可选的续派句柄使用结果。
+   - 尚未形成合法消息的流式碎片不直接进入模型历史。子 Agent 的独立缓冲保持私有，父级通过摘要和随答复返回的子 Agent ID 使用结果。
 
 4. **`model`（模型接入）**
    - 统一接口：`StreamChat(ctx *kernel.RunContext, req ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error)`。
@@ -248,7 +248,7 @@ var (
 3. **`orchestrator`（Sub-Agent 编排）**
    - 通过 Env 0 提供 `core.delegate(task, allowed_tools, max_steps, max_tokens)`，宿主注入委派端口，服务层不反向依赖控制层。
    - 执行时在当前 `turnCtx` 下调用 `subCtx := turnCtx.ForkWithBudget(...)`，通过服务遮蔽注入**保留三个本轮控制工具，业务权限受 `allowed_tools` 和最大递归深度（默认 2）限制**的 `ToolRouter`（以及可选的降级小模型）。
-   - 在独立 `TurnBuffer` 上运行完整 `TurnRunner`，完成后返回摘要和用量，回收子作用域。主 Agent 可在创建时指定 `retention=turn` 或 `session` 得到 `agent_id`，后续委派凭该 ID 加载私有历史，在新作用域中重新校验工具和预算。同一父回合可使用两种句柄，会话级历史随父回合原子提交，支持以后回合和重启后的续派。
+   - 在独立 `TurnBuffer` 上运行完整 `TurnRunner`，返回摘要、用量与 `agent_id`，回收子作用域。每次新委派自动保留子任务，父 Agent 凭 ID 在当前或后续回合加载私有历史，每次续派在新作用域中重新校验工具和预算。嵌套子任务归各自的直接父 Agent。私有历史随主回合原子提交到当前会话，支持进程重启后的续派。
    - **子 Agent 审批转交主 Agent**：子 Agent 不直接向用户发起审批。需要审批时，保存进度并返回携带来源的挂起结果；嵌套子 Agent 逐级转交，主 Agent 统一询问。用户决定沿原委派关系返回来源 Agent；恢复时保留工具权限、步数和已用预算，不重新执行已完成步骤。子 Agent 完成后，父调用才收到最终摘要；审批控制信息不混入父 Agent 的普通工具结果，子推理历史仍保持独立。
    - 子 Agent 对 Env 0 默认仅获得显式允许的只读工具，不能借配置或记忆接口扩大权限。确有宿主写授权时，其变更仍返回父级暂存，由主会话统一提交，子 Agent 不独立提交父会话状态。
    - **权限与上下文实例**：`orchestrator.New(Options, Dependencies)` 注入 TurnRunner、Router、CheckpointStore 和可选 ChildModel，不持有 SessionStore 提交接口。请求工具必须属于父有效工具集；写工具另外取宿主 `ChildCoreWriteTools` 与父写授权的交集。子输入仅含委派任务与自身历史，共享认知状态读取父 ACTING 快照，父上下文选择不自动继承；`core.context_read/search` 同时返回选择与版本，子上下文修改只影响自身。

@@ -312,7 +312,18 @@ func (e *execution) afterStep() *Result {
 		return &result
 	}
 	if req.Name == "core.fail" {
+		// The failure is itself a reply to the parent. Its private transcript may
+		// refer to descendants already called during this assignment.
+		var conversations []kernel.StateMutation
+		if e.ctx.Metadata().Kind == kernel.ScopeSubAgent {
+			for _, m := range e.buffer.PendingMutations() {
+				if m.Kind == kernel.MutationChildSession {
+					conversations = append(conversations, m)
+				}
+			}
+		}
 		result := e.abort(fmt.Errorf("%w: %s", ErrAgentFailed, args.Reason))
+		result.Mutations = conversations
 		result.FinalText = args.Reason
 		return &result
 	}

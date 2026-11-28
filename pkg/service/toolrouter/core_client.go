@@ -102,11 +102,11 @@ func NewCoreEnv(deps CoreEnvDependencies) (CoreEnvClient, error) {
 	}
 	add(ToolDelegate, map[string]any{
 		"task": str, "allowed_tools": arr, "max_steps": integer, "max_tokens": integer,
-		"retention": map[string]any{"enum": []string{"turn", "session"}},
+		"retention": map[string]any{"enum": []string{"turn", "session"}, "deprecated": true, "description": "Legacy field, ignored. Omit on new calls."},
 		"agent_id":  map[string]any{"type": "string", "minLength": 1},
 	}, "task", "allowed_tools", "max_steps", "max_tokens")
 	delegate := c.defs[ToolDelegate]
-	delegate.Description = "Delegate a task with the specified tools and budget. The main agent can set retention to turn or session on creation, then pass the returned agent_id with a new task to continue its private conversation. Omit retention on follow-ups. Send one follow-up per agent per step."
+	delegate.Description = "Delegate a task with the specified tools and budget. Every child returns an agent_id, including when it reports failure. Pass that ID with a new task to continue your child's private conversation in this chat, now or in a later turn. Send one follow-up per agent per step."
 	c.defs[ToolDelegate] = delegate
 	return c, nil
 }
@@ -345,6 +345,9 @@ func delegateOutput(r DelegateResult, err error) (CallResult, error) {
 		return CallResult{Suspension: r.Suspension}, nil
 	}
 	fields := map[string]any{"summary": r.Summary, "usage": r.Usage}
+	if r.Failed {
+		fields["failed"] = true
+	}
 	if r.AgentID != "" {
 		fields["agent_id"] = r.AgentID
 	}

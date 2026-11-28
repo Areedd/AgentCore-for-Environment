@@ -106,6 +106,7 @@ type ConfigPatch struct {
 }
 
 type DelegateRequest struct {
+	// Deprecated: all child conversations are retained in the owning session.
 	Retention    string   `json:"retention,omitempty"`
 	AgentID      string   `json:"agent_id,omitempty"`
 	Task         string   `json:"task"`
@@ -115,6 +116,7 @@ type DelegateRequest struct {
 }
 
 type DelegateResult struct {
+	Failed  bool   `json:"failed,omitempty"`
 	AgentID string `json:"agent_id,omitempty"`
 	Summary string `json:"summary"`
 	// 仅报告该 Agent 历次续跑累计的模型用量。后代任务已通过各级祖先账本计入自身用量，调用方不得再扣费。

@@ -285,8 +285,9 @@ func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *con
 	if err = context.Cause(entry.lifetime); err != nil {
 		return out, err
 	}
-	switch result.State {
-	case turn.Completed:
+	switch {
+	case result.State == turn.Completed, result.State == turn.Aborted && errors.Is(result.Err, turn.ErrAgentFailed):
+		out.Failed = result.State == turn.Aborted
 		out.Summary = result.FinalText
 		selection := entry.history.Selection
 		for _, m := range result.Mutations {
@@ -299,17 +300,15 @@ func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *con
 				out.Mutations = append(out.Mutations, copyutil.Clone(m))
 			}
 		}
-		if entry.history.Kind != "" {
-			delta := storage.ChildHistory{ParentAgentID: inv.owner.agent, Selection: selection, Events: storage.TranscriptEvents(inv.owner.turn, result.Transcript)}
-			raw, err := json.Marshal(delta)
-			if err != nil {
-				return DelegateResult{}, err
-			}
-			out.AgentID = child.Metadata().AgentID
-			out.Mutations = append(out.Mutations, kernel.StateMutation{CallID: inv.owner.call, Kind: entry.history.Kind, TargetID: out.AgentID, ExpectedRevision: entry.history.Revision, Value: raw})
+		delta := storage.ChildHistory{ParentAgentID: inv.owner.agent, Selection: selection, Events: storage.TranscriptEvents(inv.owner.turn, result.Transcript)}
+		raw, err := json.Marshal(delta)
+		if err != nil {
+			return DelegateResult{}, err
 		}
+		out.AgentID = child.Metadata().AgentID
+		out.Mutations = append(out.Mutations, kernel.StateMutation{CallID: inv.owner.call, Kind: kernel.MutationChildSession, TargetID: out.AgentID, ExpectedRevision: entry.history.Revision, Value: raw})
 		return out, nil
-	case turn.Suspended:
+	case result.State == turn.Suspended:
 		if result.Checkpoint == nil || len(result.Approvals) == 0 {
 			return out, storage.ErrCheckpointState
 		}

@@ -132,12 +132,11 @@ Env 0（`CoreEnvClient`，固定命名空间 `core`）在进程内提供作用�
 }
 ```
 
-以上四个字段每次都需要提供。默认执行一次性任务。主 Agent 还可以在首次委派时加上 `"retention": "turn"` 或 `"retention": "session"`。成功结果会额外包含 `agent_id`。
+以上四个字段每次都需要提供。首次委派省略 `agent_id`。每个子 Agent 返回答复时都会带上自己的 `agent_id`，使用 `core.fail` 报告困难时还会返回 `failed: true` 和原因。父 Agent 可以当场追问，也可以等用户在同一聊天中补充要求后再派活。嵌套委派遵循相同规则，各级父 Agent 用返回的 ID 找到自己的子 Agent。
 
-- `turn` 适合主 Agent 在回答用户前追问。父回合结束后句柄失效。
-- `session` 适合用户稍后要求同一个子 Agent 继续。私有历史随父回合原子提交。SQLite 宿主重新打开相同数据目录和会话后，已提交的句柄仍可使用。
+私有历史随主回合原子提交。SQLite 宿主重新打开相同数据目录和会话后，已提交的 ID 仍可使用。不同聊天各自持有子任务记录。旧请求中的 `retention` 字段仅用于兼容，两个旧取值都按会话保留。
 
-续派时把上一条结果中的实际 ID 填入 `agent_id`，省略 `retention`。例如：
+续派时把上一条结果中的实际 ID 填入 `agent_id`。例如：
 
 ```json
 {
@@ -155,7 +154,7 @@ Env 0（`CoreEnvClient`，固定命名空间 `core`）在进程内提供作用�
 
 - **递归深度**：默认最大深度 `MaxDelegateDepth = 2`（超限返回 `orchestrator.ErrMaxDepth`）。子任务若需继续调用 `core.delegate`，必须在 `allowed_tools` 中显式授权。
 - **工具收窄**：子 Agent 仅能获得父级有效工具集与 `allowed_tools` 的交集（加上必调控制工具 `core.finish`/`core.fail`/`core.notify`）。
-- **独立缓冲与摘要回传**：子 Agent 运行在独立的 `TurnBuffer` 中。父模型收到摘要、用量以及保留时的句柄，子任务内部消息留在私有历史中。
+- **独立缓冲与摘要回传**：子 Agent 运行在独立的 `TurnBuffer` 中。父模型收到摘要、用量和子 Agent ID，子任务内部消息留在私有历史中。
 - **预算向上穿透**：子 Agent 每次消耗的 Token 沿 `BudgetLedger` 自动累加到父级和会话级账本，触发任意祖先超限时立即熔断。
 - **审批逐级转交**：子 Agent 命中高危工具时，不直接向用户弹窗，而是保存自身 `Checkpoint` 并返回 `Suspension`，逐级回传至主 Agent 统一向用户展示原始来源并询问；用户决定沿原委派链精确回传恢复，主 Agent 不能代替用户授权。
 - **显式写授权**：默认子 Agent 只读 Env 0。仅当宿主配置了 `orchestrator.Options.ChildCoreWriteTools` 且父级也拥有该写权限时，子 Agent 的变更提案才会随 `DelegateResult.Mutations` 返回父级，作为父级单次调用的原子批次合并。
