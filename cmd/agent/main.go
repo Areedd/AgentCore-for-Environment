@@ -139,20 +139,9 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// 继承的 stdin 可能是 Go 轮询器无法唤醒的阻塞描述符，直接 Close 会一直等待 Read。先复制描述符并设为非阻塞，再调用 NewFile，使 Close 能唤醒输入协程。终端仍使用原来的行模式和回显设置，两个句柄均由本命令关闭。
-	defer stdin.Close()
-	fd, err := syscall.Dup(int(stdin.Fd()))
+	reader, err := newCLIInput(stdin)
 	if err != nil {
 		return err
-	}
-	if err := syscall.SetNonblock(fd, true); err != nil {
-		_ = syscall.Close(fd)
-		return err
-	}
-	reader := os.NewFile(uintptr(fd), "cli-stdin")
-	if reader == nil {
-		_ = syscall.Close(fd)
-		return errors.New("cannot prepare CLI stdin")
 	}
 	defer reader.Close()
 	if input.ACP {
