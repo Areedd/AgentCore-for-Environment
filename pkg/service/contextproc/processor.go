@@ -2,10 +2,10 @@ package contextproc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -16,7 +16,7 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
 )
 
-var ErrContextLimit = errors.New("request exceeds context budget after tool-result spill")
+var ErrContextLimit = errors.New("model request exceeds context budget")
 
 // ByteEstimator 以确定且保守的方式估算用量，按 UTF-8 字节数加协议开销计算。宿主也可注入与模型供应商匹配的分词器。
 type ByteEstimator struct{}
@@ -38,14 +38,8 @@ func (ByteEstimator) Estimate(messages []kernel.Message, tools []kernel.ToolDefi
 type processor struct{ opts Options }
 
 func New(opts Options) (Processor, error) {
-	if opts.ContextWindow <= 0 || opts.ToolResultTokenLimit <= 0 || opts.Results == nil {
+	if opts.ContextWindow <= 0 || opts.ToolResultTokenLimit <= 0 || opts.DropOldTurns < 0 || opts.Results == nil {
 		return nil, errors.New("invalid context options")
-	}
-	if opts.SoftThreshold == 0 {
-		opts.SoftThreshold = .75
-	}
-	if opts.SoftThreshold <= 0 || opts.SoftThreshold >= 1 {
-		return nil, errors.New("invalid compaction threshold")
 	}
 	if opts.Estimator == nil {
 		opts.Estimator = ByteEstimator{}
@@ -53,7 +47,7 @@ func New(opts Options) (Processor, error) {
 	return &processor{opts: opts}, nil
 }
 func (p *processor) messages(req AssembleRequest) ([]kernel.Message, error) {
-	all, err := ephemeral.Messages(req.History, req.LocalBuffer)
+	all, err := req.Cache.collect(req.History, req.LocalBuffer)
 	if err != nil {
 		return nil, err
 	}
@@ -64,80 +58,35 @@ func (p *processor) messages(req AssembleRequest) ([]kernel.Message, error) {
 	if err = ephemeral.ValidateSelection(all, selection); err != nil {
 		return nil, err
 	}
-	excluded, pinned := map[string]bool{}, map[string]bool{}
+	excluded := map[string]bool{}
 	for _, id := range selection.ExcludedMessageIDs {
 		excluded[id] = true
-	}
-	for _, id := range selection.PinnedMessageIDs {
-		pinned[id] = true
-	}
-	var compact storage.Compaction
-	for _, e := range req.History.PersistedEvents {
-		if e.Kind == storage.EventCompaction {
-			var c storage.Compaction
-			if err = json.Unmarshal(e.Payload, &c); err != nil {
-				return nil, err
-			}
-			if c.ThroughSeq < 0 || c.ThroughSeq >= e.Seq {
-				return nil, storage.ErrInvalid
-			}
-			if c.ThroughSeq >= compact.ThroughSeq {
-				compact = c
-			}
-		}
-	}
-	for _, e := range req.History.PendingEvents {
-		if e.Kind == storage.EventCompaction {
-			var c storage.Compaction
-			if err = json.Unmarshal(e.Payload, &c); err != nil {
-				return nil, err
-			}
-			if c.ThroughSeq < 0 || c.ThroughSeq > req.History.PersistedSeq {
-				return nil, storage.ErrInvalid
-			}
-			if c.ThroughSeq >= compact.ThroughSeq {
-				compact = c
-			}
-		}
-	}
-	covered := map[string]bool{}
-	for _, e := range req.History.PersistedEvents {
-		if e.Seq <= compact.ThroughSeq {
-			var m kernel.Message
-			if json.Unmarshal(e.Payload, &m) == nil && m.ID != "" {
-				covered[m.ID] = true
-			}
-		}
-	}
-	for id := range pinned {
-		if covered[id] {
-			compact = storage.Compaction{}
-			covered = map[string]bool{}
-			break
-		}
-	}
-	// 压缩前缀不得拆开工具调用与对应结果。
-	coveredIDs := make([]string, 0, len(covered))
-	for id := range covered {
-		coveredIDs = append(coveredIDs, id)
-	}
-	if len(coveredIDs) > 0 {
-		if err = ephemeral.ValidateSelection(all, kernel.ContextSelection{ExcludedMessageIDs: coveredIDs}); err != nil {
-			return nil, err
-		}
 	}
 	prompt := p.opts.SystemPrompt
 	if req.Instructions != "" {
 		prompt += "\n" + req.Instructions
 	}
 	out := []kernel.Message{{ID: "__core_system__", Role: kernel.RoleSystem, Content: prompt}}
-	if compact.ThroughSeq > 0 {
-		out = append(out, kernel.Message{ID: "__compaction__", Role: kernel.RoleUser, Content: "Earlier conversation summary:\n" + compact.Summary})
+	visibleTurns := map[uint64]bool{}
+	if req.Cache != nil {
+		for _, id := range selection.PinnedMessageIDs {
+			visibleTurns[req.Cache.hiddenTurn[id]] = true
+		}
 	}
 	for _, m := range all {
-		if !excluded[m.ID] && !covered[m.ID] {
-			out = append(out, m)
+		if excluded[m.ID] {
+			continue
 		}
+		if req.Cache != nil {
+			if turn := req.Cache.hiddenTurn[m.ID]; turn != 0 && !visibleTurns[turn] {
+				continue
+			}
+			if short, ok := req.Cache.shortened[m.ID]; ok {
+				m = short
+			}
+			m = copyutil.Clone(m)
+		}
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -184,18 +133,30 @@ func (p *processor) archive(scope *kernel.RunContext, m kernel.Message) (kernel.
 	return ref, true, err
 }
 func (p *processor) Assemble(scope *kernel.RunContext, req AssembleRequest) (AssembledContext, error) {
-	if err := context.Cause(scope.StdCtx()); err != nil {
+	messages, err := p.Prepare(scope, req)
+	if err != nil {
 		return AssembledContext{}, err
 	}
-	if req.History.SessionID != "" && req.History.SessionID != scope.Metadata().SessionID {
-		return AssembledContext{}, storage.ErrForbidden
-	}
-	if req.MaxOutputTokens < 0 || req.MaxOutputTokens >= p.opts.ContextWindow {
-		return AssembledContext{}, ErrContextLimit
+	return p.FitWindow(scope, req, messages)
+}
+
+func (p *processor) Prepare(scope *kernel.RunContext, req AssembleRequest) ([]kernel.Message, error) {
+	if err := req.checkScope(scope); err != nil {
+		return nil, err
 	}
 	messages, err := p.messages(req)
 	if err != nil {
+		return nil, err
+	}
+	return p.manageContext(scope, req, messages)
+}
+
+func (p *processor) FitWindow(scope *kernel.RunContext, req AssembleRequest, messages []kernel.Message) (AssembledContext, error) {
+	if err := req.checkScope(scope); err != nil {
 		return AssembledContext{}, err
+	}
+	if req.MaxOutputTokens < 0 || req.MaxOutputTokens >= p.opts.ContextWindow {
+		return AssembledContext{}, ErrContextLimit
 	}
 	out := AssembledContext{Messages: messages}
 	toolTokens := func() int64 {
@@ -208,6 +169,14 @@ func (p *processor) Assemble(scope *kernel.RunContext, req AssembleRequest) (Ass
 		return n
 	}
 	total := func() int64 { return p.opts.Estimator.Estimate(messages, req.Tools) }
+	fits := func() bool {
+		out.EstimatedInputTokens = total()
+		return out.EstimatedInputTokens <= p.opts.ContextWindow-req.MaxOutputTokens && toolTokens() <= p.opts.ToolResultTokenLimit
+	}
+	if fits() {
+		return out, nil
+	}
+	messages = slices.Clone(messages)
 	var indices []int
 	for i, m := range messages {
 		if m.Role == kernel.RoleTool || m.Name == kernel.AsyncResultName {
@@ -216,10 +185,10 @@ func (p *processor) Assemble(scope *kernel.RunContext, req AssembleRequest) (Ass
 	}
 	sort.SliceStable(indices, func(i, j int) bool { return len(messages[indices[i]].Content) > len(messages[indices[j]].Content) })
 	for _, i := range indices {
-		if toolTokens() <= p.opts.ToolResultTokenLimit && total()+req.MaxOutputTokens <= p.opts.ContextWindow {
-			break
-		}
 		m := &messages[i]
+		if len(m.Content) <= len("Stored result ; use core.result_read.") {
+			continue
+		}
 		ref, created, err := p.archive(scope, *m)
 		if err != nil {
 			return AssembledContext{}, fmt.Errorf("archive result without replaying tool: %w", err)
@@ -232,67 +201,47 @@ func (p *processor) Assemble(scope *kernel.RunContext, req AssembleRequest) (Ass
 		if len(hint) >= len(m.Content) {
 			continue
 		}
+		original := *m
 		m.Result = &ref
 		m.Content = hint
+		req.Cache.rememberResult(original, *m)
 		if created {
 			out.ArchivedResults = append(out.ArchivedResults, ref)
 		}
-	}
-	out.EstimatedInputTokens = total()
-	if toolTokens() > p.opts.ToolResultTokenLimit || out.EstimatedInputTokens+req.MaxOutputTokens > p.opts.ContextWindow {
-		return out, ErrContextLimit
-	}
-	return out, nil
-}
-func (p *processor) ProposeCompaction(scope *kernel.RunContext, req AssembleRequest) (*storage.Compaction, error) {
-	if p.opts.Summarizer == nil {
-		return nil, nil
-	}
-	if err := scope.StdCtx().Err(); err != nil {
-		return nil, err
-	}
-	messages, err := p.messages(req)
-	if err != nil {
-		return nil, err
-	}
-	if float64(p.opts.Estimator.Estimate(messages, req.Tools)+req.MaxOutputTokens) <= float64(p.opts.ContextWindow)*p.opts.SoftThreshold {
-		return nil, nil
-	}
-	if req.History.PersistedSeq == 0 {
-		return nil, nil
-	}
-	if req.State != nil && len(req.State.Selection().PinnedMessageIDs) > 0 {
-		return nil, nil
-	}
-	prefix := copyutil.Clone(req.History)
-	prefix.PendingEvents = nil
-	ms, err := ephemeral.Messages(prefix, nil)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(ms))
-	for _, m := range ms {
-		if m.Role == kernel.RoleSystem {
-			return nil, nil
+		if fits() {
+			out.Messages = messages
+			return out, nil
 		}
-		ids = append(ids, m.ID)
 	}
-	all, err := ephemeral.Messages(req.History, req.LocalBuffer)
-	if err != nil {
-		return nil, err
+	if p.opts.DropOldTurns > 0 {
+		turns, ids, err := removableTurns(req, messages, scope.Metadata().TurnID)
+		if err != nil {
+			return out, err
+		}
+		for len(turns) > 0 {
+			count := min(p.opts.DropOldTurns, len(turns))
+			remove := make(map[uint64]bool, count)
+			for _, turn := range turns[:count] {
+				remove[turn] = true
+			}
+			turns = turns[count:]
+			messages = slices.DeleteFunc(messages, func(m kernel.Message) bool { return remove[ids[m.ID]] })
+			if req.Cache != nil {
+				if req.Cache.hiddenTurn == nil {
+					req.Cache.hiddenTurn = make(map[string]uint64)
+				}
+				for id, turn := range ids {
+					if remove[turn] {
+						req.Cache.hiddenTurn[id] = turn
+					}
+				}
+			}
+			if fits() {
+				out.Messages = messages
+				return out, nil
+			}
+		}
 	}
-	if err = ephemeral.ValidateSelection(all, kernel.ContextSelection{ExcludedMessageIDs: ids}); err != nil {
-		return nil, err
-	}
-	if len(ms) == 0 {
-		return nil, nil
-	}
-	summary, err := p.opts.Summarizer.Summarize(scope, ms)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(summary) == "" {
-		return nil, errors.New("empty compaction summary")
-	}
-	return &storage.Compaction{Summary: summary, ThroughSeq: req.History.PersistedSeq}, nil
+	out.Messages = messages
+	return out, ErrContextLimit
 }

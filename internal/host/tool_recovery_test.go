@@ -16,7 +16,7 @@ import (
 )
 
 // 子进程在慢工具尚未返回时直接退出，不运行宿主关闭刷新，父进程重开同一个 SQLite。
-func TestToolCompletionSurvivesProcessExit(t *testing.T) {
+func TestModelResponseSurvivesProcessExit(t *testing.T) {
 	opts := DefaultOptions()
 	opts.Demo = true
 	if dir := os.Getenv("AGENTCORE_TOOL_CRASH_DIR"); dir != "" {
@@ -37,18 +37,18 @@ func TestToolCompletionSurvivesProcessExit(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, r := range rows {
-				if r.Message.ToolCallID == "fast" && strings.Contains(r.Message.Content, "confirmed value") {
+				if len(r.Message.ToolCalls) == 2 && r.Message.ToolCalls[1].ID == "fast" {
 					os.Exit(0)
 				}
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		t.Fatal("fast sibling was not durable before slow sibling returned")
+		t.Fatal("model response was not durable before slow sibling returned")
 	}
 	opts.DataDir = t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestToolCompletionSurvivesProcessExit$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestModelResponseSurvivesProcessExit$")
 	cmd.Env = append(os.Environ(), "AGENTCORE_TOOL_CRASH_DIR="+opts.DataDir)
 	if raw, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("child: %v: %s", err, raw)
@@ -61,7 +61,7 @@ func TestToolCompletionSurvivesProcessExit(t *testing.T) {
 			t.Error(err)
 		}
 		obs := ct.Observations(r.Messages)
-		if len(obs) != 3 || obs[1].ToolCallID != "slow" || !strings.Contains(obs[1].Content, "unknown") || obs[2].ToolCallID != "fast" || !strings.Contains(obs[2].Content, "confirmed value") {
+		if len(obs) != 3 || obs[1].ToolCallID != "slow" || !strings.Contains(obs[1].Content, "unknown") || obs[2].ToolCallID != "fast" || !strings.Contains(obs[2].Content, "unknown") {
 			t.Errorf("unexpected recovered observations: %+v", obs)
 		}
 		return ct.Finish("restored"), nil

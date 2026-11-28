@@ -132,7 +132,7 @@ func TestCLIApprovalNumberingRejectsStaleAndRejectsNextCall(t *testing.T) {
 	c.quit(t)
 }
 
-func TestCLIInterruptRetainsMemoryUntilNextCompletion(t *testing.T) {
+func TestCLIInterruptPersistsHistory(t *testing.T) {
 	opts := DefaultOptions()
 	opts.Demo = true
 	opts.DataDir = t.TempDir()
@@ -143,9 +143,9 @@ func TestCLIInterruptRetainsMemoryUntilNextCompletion(t *testing.T) {
 	c.send(t, "must not start while busy")
 	c.status.wait(t, "[busy]", 1)
 	c.send(t, "/interrupt")
-	c.status.wait(t, "[interrupted] History retained", 1)
-	if len(h.history(t, "s")) != 0 {
-		t.Fatal("CLI interrupt wrote history")
+	c.status.wait(t, "[interrupted] History saved", 1)
+	if len(h.history(t, "s")) == 0 {
+		t.Fatal("CLI interrupt lost history")
 	}
 	c.send(t, "hello")
 	c.status.wait(t, "[completed]", 1)

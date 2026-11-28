@@ -23,7 +23,48 @@ import (
 type observedStore struct {
 	storage.SessionStore
 	calls, active, max atomic.Int64
+	responseSaves      atomic.Int64
 	commit             func(context.Context, storage.CommitBatch) (storage.CommitReceipt, error)
+}
+
+func (s *observedStore) SaveToolProgress(ctx context.Context, sessionID string, rows []storage.ToolProgress) error {
+	if err := s.SessionStore.SaveToolProgress(ctx, sessionID, rows); err != nil {
+		return err
+	}
+	s.responseSaves.Add(1)
+	return nil
+}
+
+func TestCompleteResponseSavedBeforeDispatch(t *testing.T) {
+	store := &observedStore{}
+	var steps atomic.Int64
+	f := ct.New(t, ct.Model(func(_ *kernel.RunContext, _ model.ChatRequest) (*model.ChatResponse, error) {
+		switch steps.Add(1) {
+		case 1:
+			return ct.Reply("text without calls"), nil
+		case 2:
+			return ct.Reply("", ct.Call("a", "env.run", "{}"), ct.Call("b", "env.run", "{}")), nil
+		default:
+			if n := store.responseSaves.Load(); n != 2 {
+				t.Errorf("expected two model saves and no tool saves, got %d", n)
+			}
+			return ct.Finish("done"), nil
+		}
+	}))
+	store.SessionStore = f.Store
+	f.Environment(t, []string{"run"}, func(ctx context.Context, _ kernel.ToolCallRequest) (toolrouter.CallResult, error) {
+		rows, err := store.ReadToolProgress(ctx, "s")
+		if err != nil || len(rows) != 4 || len(rows[3].Message.ToolCalls) != 2 {
+			t.Errorf("missing response at dispatch: %+v %v", rows, err)
+		}
+		return ct.Output("result"), nil
+	})
+	h := start(t, f, store, Options{})
+	h.input(t, "start")
+	h.frame(t, "completed")
+	if store.responseSaves.Load() != 3 || store.calls.Load() != 1 {
+		t.Fatalf("response saves %d, final commits %d", store.responseSaves.Load(), store.calls.Load())
+	}
 }
 
 func (s *observedStore) Commit(ctx context.Context, b storage.CommitBatch) (storage.CommitReceipt, error) {
@@ -95,7 +136,7 @@ func (h *harness) submit(t *testing.T, e gateway.Event) {
 func (h *harness) input(t *testing.T, text string) {
 	h.submit(t, gateway.Event{Kind: gateway.EventUserMessage, Message: &kernel.Message{Content: text}})
 }
-func TestTwoInterruptionsRetainedThenOneCommit(t *testing.T) {
+func TestEachInterruptionCommits(t *testing.T) {
 	entered := make(chan string, 3)
 	var modelCalls atomic.Int64
 	f := ct.New(t, ct.Model(func(ctx *kernel.RunContext, r model.ChatRequest) (*model.ChatResponse, error) {
@@ -131,14 +172,14 @@ func TestTwoInterruptionsRetainedThenOneCommit(t *testing.T) {
 		}
 		ct.Receive(t, env.Cancellations())
 		events, _ := store.Read(context.Background(), "s", 0)
-		if len(events) != 0 || store.calls.Load() != 0 || h.history.Snapshot().PersistedSeq != 0 {
-			t.Fatal("interrupt flushed disk")
+		if len(events) == 0 || store.calls.Load() != int64(i) || h.history.Snapshot().PersistedSeq != int64(len(events)) {
+			t.Fatal("interrupt did not save history")
 		}
 	}
 	h.input(t, "input3")
 	h.frame(t, "completed")
 	snapshot := h.history.Snapshot()
-	if store.calls.Load() != 1 || modelCalls.Load() != 3 || len(snapshot.PendingEvents) != 0 || snapshot.PersistedSeq == 0 {
+	if store.calls.Load() != 3 || modelCalls.Load() != 3 || len(snapshot.PendingEvents) != 0 || snapshot.PersistedSeq == 0 {
 		t.Fatalf("bad batch: %+v", snapshot)
 	}
 	var last uint64
@@ -356,8 +397,8 @@ func TestInterruptedMutationNeverCommitsButNextMutationIsAtomic(t *testing.T) {
 	if item, err := view.ReadMemory(context.Background(), "keep"); err != nil || item.Content != "committed" || view.BaseRevision() != 1 {
 		t.Fatal("completed mutation not atomic", item, err)
 	}
-	if store.calls.Load() != 1 {
-		t.Fatal("per-tool persistence")
+	if store.calls.Load() != 2 {
+		t.Fatal("expected one interrupt commit and one completion commit")
 	}
 	plan, _ := view.ReadPlan(context.Background())
 	settings, _ := view.ReadSettings(context.Background(), "tone")
@@ -404,7 +445,7 @@ func TestShutdownRetainsInputAdmittedWhileInterrupting(t *testing.T) {
 	}
 }
 
-func TestInterruptSuspensionRejectsLateApprovalWithoutFlushing(t *testing.T) {
+func TestInterruptedSuspensionPersistsAndRejectsLateApproval(t *testing.T) {
 	f := ct.New(t, ct.Model(func(*kernel.RunContext, model.ChatRequest) (*model.ChatResponse, error) {
 		return ct.Reply("", ct.Call("call", "env.run", "{}")), nil
 	}))
@@ -432,8 +473,8 @@ func TestInterruptSuspensionRejectsLateApprovalWithoutFlushing(t *testing.T) {
 	if err = ephemeral.ValidateSelection(messages, kernel.ContextSelection{}); err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 0 || store.calls.Load() != 0 || len(messages) == 0 {
-		t.Fatal("interrupt executed or flushed suspended work")
+	if calls.Load() != 0 || store.calls.Load() != 1 || len(messages) == 0 {
+		t.Fatal("incorrect suspended interrupt history")
 	}
 }
 func TestRestartLoadsOnlyDurableHistoryAndIgnoresCheckpoint(t *testing.T) {

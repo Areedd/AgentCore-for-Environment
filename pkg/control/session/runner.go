@@ -298,7 +298,7 @@ func outcomeReason(err error) string {
 	case errors.Is(err, turn.ErrAgentFailed):
 		return "agent_failed"
 	case errors.Is(err, storage.ErrToolSave):
-		return "tool_save_failed"
+		return "response_save_failed"
 	case errors.Is(err, kernel.ErrUserInterrupt), errors.Is(err, context.Canceled), errors.Is(err, kernel.ErrShutdown):
 		return "cancelled"
 	default:
@@ -413,10 +413,6 @@ func transcriptEvents(r turn.Result) []storage.PendingEvent {
 		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: kind, Payload: raw})
 	}
 	if r.State == turn.Completed {
-		if r.Compaction != nil {
-			raw, _ := json.Marshal(r.Compaction)
-			events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: storage.EventCompaction, Payload: raw})
-		}
 		raw, _ := json.Marshal(r.Metrics)
 		events = append(events, storage.PendingEvent{TurnID: r.TurnID, Kind: storage.EventTurnMetrics, Payload: raw})
 	}
@@ -535,26 +531,27 @@ func (a *actor) accept(event InternalEvent) {
 		a.beginShutdown(stopRequest{cause: err, deadline: time.Now().Add(a.r.opts.ShutdownTimeout)})
 		return
 	}
-	if result.State != turn.Completed {
+	snapshot := a.r.deps.History.Snapshot()
+	batch := &storage.CommitBatch{SessionID: a.r.opts.SessionID, ExpectedSeq: snapshot.PersistedSeq, ExpectedStateRevision: a.stateRevision, Events: snapshot.PendingEvents}
+	if result.State == turn.Completed {
+		batch.ExpectedStateRevision = result.BaseStateRevision
+		batch.Mutations = result.Mutations
+	} else {
 		a.r.async.CancelTurn(result.TurnID)
 		if errors.Is(result.Err, storage.ErrToolSave) {
 			// 工具可能已有外部副作用。重试只提交封存的历史，不重新执行模型或工具。
-			snapshot := a.r.deps.History.Snapshot()
-			a.batch = &storage.CommitBatch{SessionID: a.r.opts.SessionID, ExpectedSeq: snapshot.PersistedSeq, ExpectedStateRevision: a.stateRevision, Events: snapshot.PendingEvents}
+			a.batch = batch
 			a.final = result
 			a.saveErr = result.Err
 			a.publish("commit_failed", result.Err.Error(), nil)
 			return
 		}
-		content := "history retained in memory"
-		if errors.Is(result.Err, turn.ErrAgentFailed) {
-			content = result.FinalText
+		if a.closing {
+			// 关闭流程统一刷新收尾历史，包括已接纳但尚未启动的下一条输入。
+			return
 		}
-		a.publishFrame(gateway.Frame{Kind: "interrupted", Content: content, Reason: outcomeReason(result.Err)})
-		return
 	}
-	snapshot := a.r.deps.History.Snapshot()
-	a.batch = &storage.CommitBatch{SessionID: a.r.opts.SessionID, ExpectedSeq: snapshot.PersistedSeq, ExpectedStateRevision: result.BaseStateRevision, Events: snapshot.PendingEvents, Mutations: result.Mutations}
+	a.batch = batch
 	a.final = result
 	a.startCommit()
 }
@@ -615,7 +612,10 @@ func (a *actor) acceptCommit(result CommitResult) {
 		frame := gateway.Frame{Kind: "completed", Content: a.final.FinalText, Reason: outcomeReason(a.final.Err), AsyncPending: a.r.async.Pending()}
 		if a.final.State == turn.Aborted {
 			frame.Kind = "interrupted"
-			frame.Content = "Tool completion save failed; the interrupted history has now been saved."
+			frame.Content = a.final.FinalText
+			if frame.Content == "" {
+				frame.Content = "Interrupted history saved."
+			}
 		}
 		a.publishFrame(frame)
 		a.final = nil

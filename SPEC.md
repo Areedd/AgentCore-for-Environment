@@ -42,7 +42,7 @@ AgentCore-for-Environment/
 │   │   ├── ephemeral/       # 会话内存历史 SessionHistory 与本轮临时 TurnBuffer
 │   │   └── model/           # 多厂商模型接口、OpenAI-Compatible SSE 解析与实例级 Semaphore
 │   ├── service/             # 第 2 层：领域服务层
-│   │   ├── contextproc/     # Prompt 装配、结果引用视图与非破坏性 Compaction
+│   │   ├── contextproc/     # Prompt 装配、结果引用视图与上层上下文 Hook
 │   │   ├── toolin/          # 工具入参容错修复与 JSON Schema 校验
 │   │   ├── toolrouter/      # 统一 EnvironmentClient、内置 CoreEnvClient（Env 0）、Cancel 透传
 │   │   ├── toolout/         # 有界流式接收、结果转存、脱敏、包装、错误归一化
@@ -102,7 +102,7 @@ var (
    - `Provide(key, svc)` 写入当前节点；`GetService(key)` 沿 `current -> parent -> ... -> root` 回溯。
    - Sub-Agent 借此无侵入地注入裁剪后的 `ToolRouter` 或降级小模型。
 3. **洋葱模型 Hook 继承**：
-   - Hook 点位：`HookBeforeThink`、`HookBeforeToolCall`、`HookAfterToolCall`。
+   - Hook 点位：`HookManageContext`、`HookBeforeThink`、`HookBeforeToolCall`、`HookAfterToolCall`。
    - 前置钩子（`Before*`）按 **`Root -> Leaf`** 顺序执行；后置钩子（`After*`）按 **`Leaf -> Root`** 顺序执行。
    - Hook 返回值决定控制流：
      ```go
@@ -141,11 +141,11 @@ var (
 2. **`storage`（持久化存储）**
    - **Config**：宿主管理配置支持环境变量/文件加载，通过 `atomic.Pointer[Config]` 提供无锁读取。模型仅能读取经筛选的公开配置，并暂存白名单内的会话偏好修改；不能直接调用 `Reload` 或修改密钥、权限与预算上限。
    - **EventLog（持久化历史）**：只追加表 `events(session_id, seq, turn_id, kind, payload_json, created_at)`，记录已经落盘的会话历史前缀。运行期间的最新历史由 `SessionHistory` 提供，可以包含尚未落盘的记录。
-     - 支持事件类型：`user_message`, `assistant_message`, `tool_result`, `compaction`, `turn_metrics`, `system_notice`。
-     - 正式历史按 Turn 批量追加。每个工具完成时先通过 `SaveToolProgress` 写入本次观测及配对所需的新增消息。正式提交时在同一事务清理已归档的进度，见第 4.4 节。
+     - 支持事件类型：`user_message`, `assistant_message`, `tool_result`, `turn_metrics`, `system_notice`。
+     - 正式历史按 Turn 批量追加。每次完整模型响应先写入可恢复的消息增量。正式提交时在同一事务清理已归档的进度，见第 4.4 节。
    - **CheckpointStore**：仅在 `SUSPENDED` 时保存审批续跑快照，包含当前步数、待审批调用、已完成结果、挂起的子委派、本地 Transcript、预算与 Usage。以 `CheckpointRef{ID, SessionID, TurnID, AgentID, Step}` 定位；每次挂起生成新 ID，区分不同子 Agent 及同一步中的再次挂起。`Consume` 原子标记已消费，防止同一快照重复恢复。
-     - Checkpoint 用于当前进程内仍登记有效的审批任务。进程崩溃后从 EventLog 和工具完成记录恢复消息，旧审批失效。
-     - 快照保留工具权限、写授权、MaxSteps、结果消息 ID、尚未写入 Transcript 的审批决定与摘要提案。前序步骤的已合并变更和当前步骤已完成槽位的未合并提案分别保存，不能借挂起提前结束本步骤的快照隔离。
+     - Checkpoint 用于当前进程内仍登记有效的审批任务。进程崩溃后从 EventLog 和模型响应记录恢复消息，旧审批失效。
+     - 快照保留工具权限、写授权、MaxSteps、结果消息 ID和待写入 Transcript 的审批决定。前序步骤的已合并变更和当前步骤已完成槽位的未合并提案分别保存，不能借挂起提前结束本步骤的快照隔离。
    - **SessionStore**：提供不可变 `StateView` 与统一 `Commit` 事务边界。会话 Actor 是历史及模型可写状态的唯一提交授权者；一次事务提交 EventLog 与本 Turn 的记忆、计划、偏好修改，全部成功或全部失败。默认 SQLite 实现将这些规范数据放在同一事务域；不支持该能力的后端不能用多次独立写入冒充原子提交。
    - **主动记忆**：模型通过 Env 0 查询及提出 `StateMutation`，工具协程不直接写长期记忆。取消原有独立 `Consolidate`/记忆写队列契约；可选检索索引只派生自已提交记录，不作为额外规范写入源。
    - **ResultStore**：独立保存不可变工具结果，支持流式写入、编号索引、分页读取与检索。只有存储完成后才发布 `ResultRef`；单对象、会话配额及读取页大小有界。不可变结果创建可以并发执行，不属于模型可变状态事务；引用不得指向未完成存档。
@@ -169,8 +169,9 @@ var (
    - `Assemble(ctx *kernel.RunContext, req AssembleRequest) (AssembledContext, error)`，请求包含历史、当前缓冲、状态快照、工具定义及输出空间，返回模型消息、估算输入 Token 与新存档引用：
      - 拼接稳定 System Prompt → 经视图选择的会话历史（含此前中断但未落盘记录）→ 当前 Turn 尚未移交的消息，避免重复。长期记忆、剩余预算与活跃环境通过 Env 0 按需查询，不持续改写 System Prompt 前缀。
      - `EventLog` 用于会话加载与重建；运行期间不能仅靠重新读取持久化库构造上下文，也不能因历史尚未落盘而忽略它。
-   - 当估算 Token 超出窗口软阈值（如 75%）时，生成摘要并产出一条非破坏性 `compaction` 提案，由会话统一接纳，不物理删改旧历史。持久化事件的 `ThroughSeq` 只覆盖已有持久化序号的前缀；会话中未被摘要覆盖的历史（包括待写记录）仍须保留在上下文中。
-   - 工具结果总量超限按第 4.5 节转存正文，在输入视图保留编号、预览和原调用配对。所有记录仍可按消息/结果编号查询，不因未落盘而不可见；普通文本摘要不等于修改原始历史。
+   - TurnRunner 调用 `Prepare` 组装候选消息。同一 Turn 首次解码历史，后续步骤追加新增的助手消息、工具观测及已投递输入。候选阶段按当前上下文选择组装，没有窗口或消息条数截断。上层的 `manage_context` 可修改本次消息，`before_think` 随后可修改整个模型请求。
+   - 发送前统一调用 `FitWindow`，无 Hook 时同样执行。最终消息和工具定义的估算用量加预留输出须在窗口内，工具结果也须满足累计额度。超限先按正文长度从大到小转存，以结果编号替换正文并保留工具配对。仍超限时按历史顺序每批移出 `ContextDropTurns` 个可淘汰的完整旧 Turn，每批后复核，末批可少于配置值。默认配置为 1，0 关闭旧轮淘汰。保护系统指令、当前 Turn、含固定消息的 Turn 和无法识别轮次的消息。无法满足额度时返回 `ErrContextLimit`，结束本次推理。
+   - 已移出的轮次和已缩短的正文在同一 Turn 的后续模型步骤中沿用；显式固定此前移出的消息可重新显示该轮。窗口处理只改变模型视图，完整历史仍可按消息或结果编号查询。上层可自行实现语义摘要。
 
 2. **`toolin`（工具入参处理）**
    - 流水线：轻量 JSON 修复（剥离 Markdown 代码围栏、修尾逗号） → `jsonschema` 强校验。
@@ -210,9 +211,9 @@ var (
    - **严禁在 `select` 分支内执行任何 I/O 或耗时操作**。
    - **优先级双 `select`**：每轮先非阻塞读取 `ControlCh`，无高优信号再同时 `select` `ControlCh`、`InputCh`、`internalCh`（接收 Turn 完成/挂起通知）和 `s.ctx.Done()`。
    - **单写者与防串台**：独占 `SessionHistory` 写入与 `EventLog` 提交授权；维护单调递增 `activeTurnID`。
-     - 收到新消息或 `EventInterrupt`：立即调用 `activeTurn.Cancel(ErrUserInterrupt)` 发出取消信号，安排本轮记录收尾、移交与资源回收，不在 Actor 内同步等待 `Dispose`。中断本身不触发历史落盘。
+     - 收到新消息或 `EventInterrupt`：立即调用 `activeTurn.Cancel(ErrUserInterrupt)` 发出取消信号，安排本轮记录收尾、移交与资源回收，不在 Actor 内同步等待 `Dispose`。中断收尾触发历史事务。
      - 收到 `EventTurnFinished`：校验 `TurnID == activeTurnID` 后接纳本轮历史，以 `SessionStore.Commit` 原子写入全部待写历史及本轮暂存变更；成功后才推进持久化位置与状态版本。失败保留待提交批次并报告，不宣称修改已经持久化。
-     - 对主动中断的 Turn，登记其待收尾身份，只接纳一次对应的历史移交。下一轮装配上下文前必须纳入这段记录；无对应身份的旧事件、重复移交与收尾后的迟到输出不能改写新一轮状态。历史移交不代表恢复旧 Turn 的执行权，也不触发单独写库。
+     - 对主动中断的 Turn，登记其待收尾身份，只接纳一次对应的历史移交。下一轮装配上下文前必须纳入这段记录；无对应身份的旧事件、重复移交与收尾后的迟到输出不能改写新一轮状态。历史移交不代表恢复旧 Turn 的执行权，保存成功后再通知中断完成。
      - 收到挂起结果：由主 Agent 统一呈现本轮自身及子 Agent 转来的审批请求，保留原始来源，避免不同子任务的调用混淆。
      - 收到 `EventApprove`：校验当前仍有效的 Checkpoint 引用和待审批调用。主任务请求直接续跑；子任务请求沿已保存的委派关系送回来源 Agent。拒绝转为该调用的错误观测，已完成调用不重跑；中断或进程重启前遗留的审批不能启动过期执行。
    - **单次提交调度**：Actor 接纳合法完成结果后，固定不可变 `CommitBatch`，由一个临时协程调用 `SessionStore.Commit`；同一会话最多一次提交在执行，不设置多批次提交队列。提交协程只执行存储并向容量为 1 的完成通道返回 `CommitResult`，不得修改会话内存。Actor 核验提交尝试编号后，统一更新已持久化位置与状态版本。
@@ -226,7 +227,7 @@ var (
    - 每次模型响应必须调用至少一个工具。固定系统指令随上下文装配，Go 请求设置 `RequireTool`，OpenAI 兼容请求发送 `tool_choice="required"`。普通响应缺少调用时，在历史追加纠正提示并再次推理。每次请求均消耗步数，报告的 Token 用量照常计费。用户中断、步数或预算限制、供应商明确截断、拒绝和执行错误沿各自路径收尾。
    - `core.finish({"message":"最终回答"})` 成功后结束当前 Turn，主会话保存成功后发布最终回答。`core.fail({"reason":"原因"})` 以 `ErrAgentFailed` 中止当前 Turn，丢弃暂存状态，按中断规则保留历史。终止工具须单独调用，混入其他调用时整批拒绝，为每个调用记录错误观测，模型可在下一步修正。
    - `core.notify({"message":"进度"})` 发布进度后继续循环。子 Agent 的显式通知附带来源 ID，子任务只结束自己的 Turn。三个工具均通过 Env 0 的入参校验和治理 Hook。空业务授权仍保留这三个工具。
-   - **并发保序扇出**。每个调用有独立的超时作用域。工作协程按完成顺序报告槽位，控制层逐个保存。OBSERVING 按模型原始调用顺序组装结果。兄弟工具仍在运行时，已返回的结果即可落盘。
+   - **并发保序扇出**。每个调用有独立的超时作用域。工作协程按完成顺序报告槽位。OBSERVING 按模型原始调用顺序组装结果。结果随下一次模型输出或 Turn 收尾批量保存。
    - **步骤隔离**：这里的“步骤”指一次 THINKING → ACTING → OBSERVING，不是整个用户 Turn。同一步工具读取同一份 ACTING 前快照；Env 0 写工具只返回提案，OBSERVING 按原始调用下标合并，同一对象的后续冲突写返回错误，不按完成先后覆盖。下一步 THINKING 和工具读取才看到已合并覆盖层；其他 Turn 看不到尚未提交的修改。
    - **推理协程退出后等待审批（`SUSPENDED`）**：当 `PolicyGuard` 对某工具返回 `HookSuspend`，或子委派返回 `Suspension` 时，等待同轮其余非挂起工具收尾，将状态写入 `CheckpointStore` 并返回挂起结果。依赖该子任务结果的父调用保留为待续跑槽位，挂起逐级返回主 Agent，由主 Agent 询问用户。等待期间不保留阻塞在审批上的推理协程，会话入口继续处理控制消息。
      - Checkpoint 同时保存待提交变更与基准状态版本；挂起不是提交，续跑继续使用本次 Turn 的覆盖层。用户中断后这些变更丢弃，对话仍按第 4.4 节保留。
@@ -237,7 +238,7 @@ var (
      - 会话按入队顺序交付已完成结果。活跃主 Turn 在每次组装提示词前取走当前全部结果；已经发出的模型请求继续执行。空闲时由首条结果启动新 Turn，其余已到达结果一并装配。审批挂起、保存中或等待保存重试期间留在队列，保存重试仅重交原批次。`core.finish` 允许在任务仍运行时成功结束当前 Turn。
      - 每个会话中执行中及已完成待投递的任务共用有界容量 `InternalCapacity`，默认 32。队列满时派发返回错误。用户打断或显式失败取消该 Turn 尚在运行的任务。关闭时回收在途任务并刷新就绪结果。同一会话重开时，已落盘的待投递结果重新进入队列。
      - 达到 `MaxSteps` 时，完成最后一轮全部工具调用并写入观测，再以 `ErrMaxSteps` 结束，绝不留下悬空 `tool_call`。
-     - 被 `EventInterrupt` 打断时，保留已经发生的用户消息、完整助手消息与已确认工具结果。已发出但尚无确认结果的工具调用补齐对应的“本轮已中断，执行结果未知”观测；明确尚未发出的调用标记为未执行，不把未知结果说成失败或已回滚。整理后的记录移交 `SessionHistory`，供下一轮使用并延后批量落盘。
+     - 被 `EventInterrupt` 打断时，保留已经发生的用户消息、完整助手消息与已确认工具结果。已发出但尚无确认结果的工具调用补齐对应的“本轮已中断，执行结果未知”观测；明确尚未发出的调用标记为未执行，不把未知结果说成失败或已回滚。整理后的记录移交 `SessionHistory`，保存成功后供下一轮使用。
 
 3. **`orchestrator`（Sub-Agent 编排）**
    - 通过 Env 0 提供 `core.delegate(task, allowed_tools, max_steps, max_tokens)`，宿主注入委派端口，服务层不反向依赖控制层。
@@ -251,12 +252,12 @@ var (
    - **写提案顺序**：授权共享状态变更可包含子任务多步骤对同一目标的连续修订，以 `IndexedMutations.Sequential` 作为受信任委派批次送入父 OBSERVING；仍与同一步其他调用按原始下标整体检查冲突。子上下文变更不提交父状态。预算按实际 Usage 穿透，恢复局部账本不重复扣减；DelegateResult.Usage 仅报告该子 Agent 自身模型调用的累计量，整个子树总消耗看层级 BudgetLedger。
    - **取消与收尾**：子 Scope 派生于逻辑父 Scope，并监听当前委派调用的取消/期限。Env 0 的进程内执行在工具协程中同步收尾后返回，确保父步骤快照不先于子任务释放。远端请求使用带唯一工具 Scope 的不透明 CallID，取消使用相同 ID；模型协议与审批仍保留原 CallID，避免多 Agent 的 ID 重用串台。
 
-### 4.4 工具完成、会话提交与恢复
+### 4.4 模型响应、会话提交与恢复
 
-1. **任务取消与历史保留分离**：中断停止当前模型请求和工具调用，但不删除会话内存历史。`SessionHistory` 与 `TurnBuffer` 生命周期分离，下一轮可以直接读取此前中断轮次的有效记录，无需等待其落盘。
-2. **每个工具完成时保存**。会话记录器按稳定消息 ID 写入工具观测、原始槽位及新增对话前缀，包括用户消息、助手调用和此前中断轮次留下的待写消息。并行调用分别保存，最终历史按原始槽位排列。挂起的审批仍使用 Checkpoint。超大结果沿用 ResultStore 引用。
-3. **异步派发与投递**。`core.async` 先保存接纳回执，再启动外部调用。后台完成时，独立保存具名结果和消息 ID，再唤醒会话。已在内存取走的结果，须在其进入持久化对话前缀或正式历史后才能解除待投递标记。普通用户输入的 `Submit` 仅确认进入内存队列。
-4. **Turn 提交**。`SessionStore.Commit` 在同一事务追加待写历史、提交本轮有效的记忆、计划及偏好修改，并清理已归档进度。中断保留对话并撤销本轮修改。同步观测保存失败时停止推理并报告保存失败，显式重试只补写历史。后台结果保存失败时报告告警，保留实际结果供本进程投递和后续提交。
+1. **任务取消与历史保留分离**：中断停止当前模型请求和工具调用，但不删除会话内存历史。`SessionHistory` 与 `TurnBuffer` 生命周期分离，中断收尾独立保存对话，成功后才发布 interrupted 并接纳下一轮。
+2. **模型响应保存**。每次收到完整、协议有效的模型响应时，在工具派发前，将上次保存后的用户消息、工具结果和本次助手消息在一个事务中写入恢复记录。流式分片只在内存聚合。工具结果按原调用顺序写入下一次响应批次，或在 Turn 完成、中断时写入正式历史。
+3. **异步派发与投递**。`core.async` 在完整模型响应保存后派发外部调用。后台完成时，独立保存具名结果和消息 ID，再唤醒会话。已在内存取走的结果，须在其进入持久化对话前缀或正式历史后才能解除待投递标记。普通用户输入的 `Submit` 仅确认进入内存队列。
+4. **Turn 提交**。`SessionStore.Commit` 在同一事务追加待写历史、提交本轮有效的记忆、计划及偏好修改，并清理已归档进度。中断保留对话并撤销本轮修改。模型响应保存失败时停止推理并报告保存失败，显式重试只补写历史。后台结果保存失败时报告告警，保留实际结果供本进程投递和后续提交。
 5. **进程崩溃恢复**。重开会话时，加载 EventLog，将已落盘的未结束主 Turn 整理为中断历史，按原始调用槽位补齐“执行结果未知”，恢复已完成待投递的后台消息。恢复不重发外部工具、不重放旧审批，也不应用未提交的状态修改。子 Agent 的私有推理记录不进入父会话历史。
 
 ### 4.5 大结果存档与按编号读取
@@ -265,7 +266,7 @@ var (
 2. **引用替代正文**：存储完成后为结果分配稳定 `result_id`，上下文保留调用 ID、简短预览、大小、完整性标志和读取方式。原始对话中的事实不改写，模型输入视图可以使用引用替代正文；已有编号复用，不能反复存相同结果。
 3. **模型主动读取**：`core.result_read(result_id, offset, max_bytes)` 分页读取，`core.result_search` 检索匹配片段，`core.result_list` 查询索引。所有返回再次受页大小和总上下文限制；分页结果复用源编号，避免“读结果又存成新结果”的循环。消息本身也有稳定 ID，尚未落盘的消息可通过 `core.context_read/search` 查询。
 4. **完整性与配额**：保存的是经过既有脱敏规则处理、允许模型访问的正文。存档硬上限、会话配额、页大小均由宿主配置且有界；超限、取消或传输失败如实标记内容不完整。存档失败不发布伪引用，不改变外部操作是否已执行的事实。保留策略由宿主管理，不得删除仍被有效历史/Checkpoint 引用的结果。
-5. **上下文视图**：模型可暂存 pin/exclude 等视图调整，下一步生效，但不能排除强制指令或破坏调用配对。正文归档不等于删除历史；预算熔断也不等于模型输入窗口控制。装配时同时计算提示、工具定义、消息和回复空间。普通长对话的自动摘要细则仍可单独完善。
+5. **上下文视图**：模型可暂存 pin/exclude 等视图调整，下一步生效。系统指令和工具配对须保留；原始记录可回读。上层可在 Hook 中实现长对话策略，Core 在所有请求 Hook 后按第 4.2 节执行窗口检查。
 
 ### 4.6 零号环境（Env 0）的能力与权限
 
@@ -306,7 +307,7 @@ Env 0 仍执行工具权限与对象级校验。子 Agent 默认只读；允许�
 
 1. **协议与能力**：遵循 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 的 stdio JSON-RPC 交互，UTF-8 每行一个 JSON 对象，stdout 专用于协议。支持 `initialize`、`session/new`、`session/prompt`、`session/update`、`session/request_permission`、`session/cancel`；`$/cancel_request` 可取消准备中的新会话或当前 prompt。提示内容支持文本及资源链接，链接作为引用交给模型，不自动抓取。能力明确声明不支持图片、音频、嵌入资源和 `session/load`；不实现客户端文件/终端代理、会话模式与 OAuth。未知方法或不支持内容返回协议错误。
 2. **会话隔离**：新会话分配唯一 ID，要求存在的绝对 cwd，每会话最多 16 个 MCP 服务。准备/连接 I/O 在受管任务中进行，最多 8 个并发准备、默认总共 128 个会话；准备完成才返回 sessionId。`ManagerDependencies.Configure` 只绑定预装配的作用域服务，不做 I/O。`Registry.Fork` 复制工具表，MCP 工具、cwd 上下文和审批查找均来自当前会话，继承到其授权子任务，不改全局 cwd。所有会话仍共用模型并发上限和持久化组件。
-3. **完成与取消**：同会话最多一个未完成 prompt，忙碌时新 prompt 明确失败；不同会话可并发。增量与工具更新先发送，成功保存后才返回 prompt 结果。工具 ID 包含 Agent、Turn、Step、原始 CallID。Actor 在启动 worker 前发布 `turn_started`，gateway 可补发此前到达的取消；中断完成移交后返回 `cancelled`。超步数、输出 Token 限制、模型拒绝、模型失败分别映射到对应停止原因或 JSON-RPC 错误。已接纳的完成结果不会因稍后取消而撤销保存。
+3. **完成与取消**：同会话最多一个未完成 prompt，忙碌时新 prompt 明确失败；不同会话可并发。增量与工具更新先发送，成功保存后才返回 prompt 结果。工具 ID 包含 Agent、Turn、Step、原始 CallID。Actor 在启动 worker 前发布 `turn_started`，gateway 可补发此前到达的取消；中断记录保存后返回 `cancelled`。超步数、输出 Token 限制、模型拒绝、模型失败分别映射到对应停止原因或 JSON-RPC 错误。已接纳的完成结果不会因稍后取消而撤销保存。
 4. **审批与保存失败**：只提供本次允许/拒绝，精确保留来源 Checkpoint 与 CallID。一次只询问一个调用，部分续跑生成新 ExecutionID 后才处理下一请求，旧代次/迟到答复不生效；不认识的决定按取消处理。保存失败暂停新 prompt，扩展 `_agentcore/retry_commit` 仅提交 `EventRetryCommit`，不重跑模型/工具；不冒充 ACP 标准方法。
 5. **MCP 接入职责**：`internal/host/mcpclient` 使用官方 Go SDK，连接 stdio 和 Streamable HTTP；另提供 `ConnectTransport` 供 Go 宿主注入已有连接。MCP 协商从 2025-11-25 开始，工具清单在会话建立时冻结，最多 16 页/256 个工具。SDK 负责 JSON-RPC、取消及连接关闭；不启用 sampling、elicitation、自动多轮工具重试或 OAuth。旧式 HTTP+SSE 配置不支持并明确拒绝。
 6. **执行环境边界**：stdio 按客户端提供的可执行文件、argv、env 启动直接子进程，设置该会话 cwd；不经过 Shell，不创建工作区/容器/沙箱，不安装软件，不代管服务的子进程树。仅继承基础运行环境变量，不自动继承宿主模型密钥；额外凭证由客户端显式传入。远程 HTTP 使用给定 URL/headers，禁止重定向及覆盖协议专用头。连接失败使新会话创建失败，已建立连接在 Manager join 后关闭。

@@ -30,7 +30,7 @@ type Config struct {
 	MaxToolResultContextTokens int64
 	ResultArchiveQuotaBytes    int64
 	ContextWindow              int
-	CompactionRatio            float64
+	ContextDropTurns           int
 	StreamQueueSize            int
 	MaxDelegateDepth           int
 	Policy                     map[kernel.RiskLevel]kernel.HookAction
@@ -55,9 +55,9 @@ const (
 	EventUserMessage      EventKind = "user_message"
 	EventAssistantMessage EventKind = "assistant_message"
 	EventToolResult       EventKind = "tool_result"
-	EventCompaction       EventKind = "compaction"
-	EventTurnMetrics      EventKind = "turn_metrics"
-	EventSystemNotice     EventKind = "system_notice"
+
+	EventTurnMetrics  EventKind = "turn_metrics"
+	EventSystemNotice EventKind = "system_notice"
 )
 
 type Event struct {
@@ -76,12 +76,6 @@ type PendingEvent struct {
 	Payload json.RawMessage
 }
 
-// Compaction 仅摘要截至 ThroughSeq 的不可变历史前缀。序号更大的事件仍然可见，即使它们早于本摘要事件落盘。
-type Compaction struct {
-	Summary    string `json:"summary"`
-	ThroughSeq int64  `json:"through_seq"`
-}
-
 // EventReader 在打开或重建会话时加载已落盘历史。运行时从包含待写数据的会话内存快照组装模型输入。Read 按序号升序返回，afterSeq 为 0 时从首个事件开始。
 type EventReader interface {
 	Read(ctx context.Context, sessionID string, afterSeq int64) ([]Event, error)
@@ -89,7 +83,7 @@ type EventReader interface {
 
 // EventLog 定义底层历史接口。会话控制层通过 SessionStore 将历史与暂存状态放在同一事务中提交，不单独写记忆。
 // 仅当 expectedSeq 等于当前序号时，Append 才原子追加整批记录，新会话的序号为 0。失败或取消不能留下部分记录。
-// 只有会话可授权写入。轮次完成时一并写入待写前缀，包括较早的中断轮次。每个工具完成时由 ToolProgressWriter 单独保存观测，正式提交时与本接口的历史记录交接。此接口不规定后台任务或提交队列。
+// 只有会话可授权写入。轮次完成时一并写入待写前缀，包括较早的中断轮次。每次完整模型响应由 ToolProgressWriter 增量保存消息，正式提交时与本接口的历史记录交接。此接口不规定后台任务或提交队列。
 type EventLog interface {
 	EventReader
 	Append(ctx context.Context, sessionID string, expectedSeq int64, events []PendingEvent) ([]Event, error)
@@ -130,7 +124,6 @@ type PendingDelegation struct {
 }
 
 type Checkpoint struct {
-	Compaction        *Compaction               `json:"compaction,omitempty"`
 	MaxSteps          int64                     `json:"max_steps"`
 	ToolNames         []string                  `json:"tool_names"`
 	WritableCoreTools []string                  `json:"writable_core_tools"`
@@ -150,7 +143,7 @@ type Checkpoint struct {
 }
 
 // Save 仅接受 SUSPENDED 状态。Consume 原子地把检查点标为已消费并返回快照，重复或过期审批不能让同一轮次续跑两次。
-// Ref 区分不同 Agent 及同一步骤内多次挂起。这些快照只支持已登记的活跃执行续跑。崩溃后从 EventLog 和工具完成记录重建历史，不自动恢复检查点或重放未完成调用。
+// Ref 区分不同 Agent 及同一步骤内多次挂起。这些快照只支持已登记的活跃执行续跑。崩溃后从 EventLog 和模型响应记录重建历史，不自动恢复检查点或重放未完成调用。
 type CheckpointStore interface {
 	Save(ctx context.Context, checkpoint Checkpoint) error
 	Load(ctx context.Context, ref kernel.CheckpointRef) (*Checkpoint, error)

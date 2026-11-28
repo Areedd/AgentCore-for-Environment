@@ -10,9 +10,10 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
 )
 
-// ToolProgress 在工具完成时保存恢复所需的消息。Position 是本地对话位置，后台待投递结果使用 QueuedToolPosition。
+// QueuedToolPosition 标记独立投递的后台结果。
 const QueuedToolPosition = -1
 
+// ToolProgress 沿用原存储格式，记录模型响应边界的对话增量及后台待投递结果。
 type ToolProgress struct {
 	AgentID  string
 	TurnID   uint64
@@ -122,4 +123,4 @@ func (s *MemoryStore) ReadToolProgress(ctx context.Context, session string) ([]T
 	return copyutil.Clone(s.progress[session]), nil
 }
 
-var ErrToolSave = errors.New("could not persist tool completion")
+var ErrToolSave = errors.New("could not persist conversation progress")

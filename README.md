@@ -36,7 +36,7 @@
   四级树状作用域（`ScopeRoot` → `ScopeSession` → `ScopeTurn` / `ScopeSubAgent` → `ScopeToolCall`）原生承载级联取消原因（`CancelCause`）、分层原子预算超限熔断（`BudgetLedger`）、作用域服务遮蔽（Scoped Shadowing）、双向洋葱 Hook（`Before*` 自顶向下、`After*` 自底向上）、LIFO 防死锁资源回收与 OpenTelemetry Span 全链路透传。
 - **双层主循环与零协程驻留挂起恢复**
   - **外层会话 Actor（`SessionRunner`）**：双优先级有界通道（高优控制队列容量 8、普通输入队列容量 32），永不阻塞，独占 `SessionHistory` 与持久化提交权；正常完成时通过 `SessionStore.Commit` 在同一事务内原子落盘历史与暂存变更。
-  - **内层推理 FSM（`TurnRunner`）**：支持同一步多工具并发保序扇出、`<100ms` 级用户中断与未落盘历史保留（下一轮完成时合并批量落盘），以及命中高危治理策略时写入 `Checkpoint` 并释放推理协程，等待审批通过后精确断点续跑。
+  - **内层推理 FSM（`TurnRunner`）**：支持同一步多工具并发保序扇出、`<100ms` 级用户中断与中断历史保存，以及命中高危治理策略时写入 `Checkpoint` 并释放推理协程，等待审批通过后精确断点续跑。
 - **会话级异步工具与嵌套 Sub-Agent 编排**
   - 通过 `core.async` 后台执行长耗时外部工具，模型拿到 `task_id` 回执后即可继续工作或结束当前轮次，结果到达后由会话自动注入上下文或开启新 Turn 处理。
   - 通过 `core.delegate` 派生独立 `TurnBuffer` 的子 Agent，支持递归深度限制、子模型覆盖、预算向上穿透；子 Agent 审批不直接弹窗，而是逐级转交主 Agent 询问用户并沿原委派链精确回传。
@@ -62,7 +62,7 @@
 │                             ▼                              │ RunCtx   │ │
 │  ┌──────────────────────────────────────────────────────┐  │ 作用域树  │ │
 │  │ 2. 领域服务层 (pkg/service)                           │  │ 级联取消  │ │
-│  │  • contextproc: 上下文装配 / 非破坏性摘要 / 累计转存    │  │ LIFO回收 │ │
+│  │  • contextproc: 上下文装配 / 上层上下文 Hook / 累计转存    │  │ LIFO回收 │ │
 │  │  • toolin: 残缺 JSON 修复 / JSON Schema 强校验        │  │          │ │
 │  │  • toolrouter: 统一路由 / Env 0 (CoreEnvClient) 直连  │  │ [2]      │ │
 │  │  • toolout: 256 KiB 阈值流式转存 / 脱敏 / 错误归一化    │  │ TraceCtx │ │
@@ -93,7 +93,7 @@
 | 运行场景 | 核心流转路径 |
 | --- | --- |
 | **正常闭环** | 入站消息 → 派生 `ScopeTurn` → 装配有界上下文 → 步骤快照隔离执行工具并按调用下标合并 Env 0 提案 → `core.finish` 合法完成后，由 Actor 在单次事务中原子提交待写历史与暂存变更。 |
-| **随时打断** | `/interrupt` 或新消息进入高优 `ControlCh` → 立即 `activeTurn.Cancel(ErrUserInterrupt)` → 断连 LLM 流并向环境发送 `NotifyCancel` → 撤销未提交的暂存变更、为未完成调用补齐未知状态观测 → 移交 `SessionHistory` 留待下一轮一并落盘。 |
+| **随时打断** | `/interrupt` 或新消息进入高优 `ControlCh` → 立即 `activeTurn.Cancel(ErrUserInterrupt)` → 断连 LLM 流并向环境发送 `NotifyCancel` → 撤销未提交的暂存变更、为未完成调用补齐未知状态观测 → 保存中断历史后发布终止事件。 |
 | **高危挂起与续跑** | `PolicyGuard` 返回 `HookSuspend`（或子 Agent 转交挂起请求）→ 等待同批非挂起调用收尾 → 写入 `Checkpoint` 并释放推理协程 → 主 Agent 向用户展示编号与原始来源 → `/approve N` 或 `/reject N` 精确恢复原调用继续执行。 |
 
 ---
@@ -185,6 +185,7 @@ go run ./cmd/agent --tools demo.echo --max-steps 2 --max-output-tokens 128 --max
 | `--session-max-tokens` | `64000` | 单 Session 总 Token 熔断阈值 |
 | `--model-concurrency` | `4` | 模型实例级并发请求上限 |
 | `--context-window` | `128000` | 上下文窗口预算 |
+| `--context-drop-turns` | `1` | 工具正文转存后仍超限时，每批移出最早的几个完整历史 Turn。设为 0 可关闭旧轮淘汰 |
 | `--max-sessions` | `128` | 单进程最大接纳会话数 |
 | `--model-timeout` | `30s` | 单次模型请求超时 |
 | `--tool-timeout` | `30s` | 单次工具调用超时 |
@@ -310,11 +311,17 @@ func main() {
 
 主会话中模型可通过 `core.async`（例如 `{"tool":"demo.sleep","arguments":{"milliseconds":1000}}`）将当前可用的外部工具（含获准的 MCP 工具）派发到会话后台执行：
 - 目标工具通过入参校验和治理审批后，模型**立即收到含 `task_id` 的回执**，无需轮询，可继续工作或直接 `core.finish`。
-- 接纳回执落盘后启动后台任务。任务完成时先保存结果，再放入会话有界队列。活跃 Turn 在下次组装提示词时取走就绪结果；会话空闲时，结果会触发新 Turn。重开同一会话可以恢复已保存的待投递结果。
+- 模型响应落盘后启动后台任务。任务完成时先保存结果，再放入会话有界队列。活跃 Turn 在下次组装提示词时取走就绪结果；会话空闲时，结果会触发新 Turn。重开同一会话可以恢复已保存的待投递结果。
 
 ### 用户消息与工具结果何时落盘
 
-普通用户消息在 `Submit` 成功时进入内存队列。进入 Turn 后，第一次工具完成会连同该用户消息、助手的工具调用一起写盘。之后每个工具结果单独保存，并行批次中先返回的工具可以先落盘。Turn 提交时才将对话归入正式历史，同时提交记忆、计划和会话偏好。若进程提前退出，重开会话会恢复已保存的对话，缺少回执的调用标为“执行结果未知”。仅在用户入口排队的消息可能丢失。
+普通用户消息在 `Submit` 成功时进入内存队列。每次收到完整、协议有效的模型响应时，在工具派发前，将上次保存后的用户消息、工具结果和本次助手消息在一个事务中写入恢复记录。流式分片只在内存聚合。工具结果按原调用顺序写入下一次响应批次，或在 Turn 完成、中断时写入正式历史。
+
+### 模型请求如何组装和检查窗口
+
+每个 Turn 从会话历史开始，每个后续模型步骤追加本轮新产生的消息。Core 组装系统指令、当前选中的消息及可用工具，候选阶段没有长度或消息条数限制。上层可用 `manage_context` 修改本次请求的消息，再用 `before_think` 修改完整的 `model.ChatRequest`。
+
+每次发送前，Core 在同一个环节检查最终请求，包括工具定义和预留输出空间。超过总窗口或工具结果额度时，优先把较长的工具正文替换为可读取的存档编号。如果仍超限，按 `--context-drop-turns` 分批移出最早的可淘汰 Turn，每批后复核。当前 Turn、系统指令和含固定消息的 Turn 均保留。无法满足额度时返回 `contextproc.ErrContextLimit`。这一流程在没有 Hook 时照常执行。窗口处理只影响模型视图，原始消息仍可通过 Env 0 查询。
 
 ### 完整 Env 0 工具清单与权限边界
 
@@ -352,7 +359,7 @@ AgentCore-for-Environment/
 │   │   ├── ephemeral/                   # 会话内存历史 SessionHistory 与单轮 TurnBuffer
 │   │   └── model/                       # ModelProvider 接口、OpenAI-Compatible SSE 聚合与实例级 Semaphore
 │   ├── service/                         # 第 2 层：领域服务层
-│   │   ├── contextproc/                 # 稳定指令前缀、视图选择、累计超限转存与非破坏性 Compaction
+│   │   ├── contextproc/                 # 稳定指令前缀、视图选择、累计超限转存与上下文管理 Hook
 │   │   ├── toolin/                      # 残缺 JSON 自动修复与 jsonschema/v6 强校验
 │   │   ├── toolrouter/                  # 统一 EnvironmentClient 路由、命名空间隔离与 Env 0 (CoreEnvClient)
 │   │   ├── toolout/                     # 有界流式接收、256 KiB 转存、跨块脱敏与错误归一化
@@ -402,7 +409,7 @@ AgentCore-for-Environment/
 | [`storage` 结果存档](pkg/foundation/storage/results.go) | `ResultStore`、`ResultWriter`、`ResultPage`、`ResultRef` | 有界流式存档、编号读取、UTF-8 分页与检索 |
 | [`foundation/ephemeral`](pkg/foundation/ephemeral/contracts.go) | `SessionHistory`、`HistorySnapshot`、`TurnBuffer` | 保留中断历史、深拷贝快照、移交后清理本轮缓冲 |
 | [`foundation/model`](pkg/foundation/model/contracts.go) | `ModelProvider`、`ChatRequest`、`StreamDelta`、`ChatResponse`、`OpenAIOptions` | 流式接口、按 `index` 合并工具分片、Usage 归属与工具名还原 |
-| [`service/contextproc`](pkg/service/contextproc/contracts.go) | `Processor`、`AssembleRequest`、`AssembledContext`、`Summarizer`、`TokenEstimator` | 稳定指令前缀、状态视图、累计结果超限转存 |
+| [`service/contextproc`](pkg/service/contextproc/contracts.go) | `Processor`、`AssembleRequest`、`AssembledContext`、`ContextInput`、`TokenEstimator` | 稳定指令前缀、状态视图、累计结果超限转存 |
 | [`service/toolin`](pkg/service/toolin/contracts.go) | `Processor`、`Result` | JSON 容错修复、Schema 校验、失败时不调用环境 |
 | [`service/toolrouter`](pkg/service/toolrouter/contracts.go) | `EnvironmentClient`、`ResumableEnvironment`、`ToolRouter`、`Registry`、`CallResult` | 统一环境协议、Deadline/Cancel 透传、委派挂起/续跑 |
 | [`toolrouter` Env 0](pkg/service/toolrouter/coreenv.go) | `CoreEnvClient`、`Invocation`、`CoreEnvDependencies`、`Delegator` | 状态/环境/结果/上下文/记忆/计划/配置工具，受控读写 |
@@ -418,8 +425,8 @@ AgentCore-for-Environment/
 
 - **资源与配额边界**：结果存档默认单对象上限 `16 MiB`、单会话配额 `128 MiB`、单次读取页上限 `64 KiB`、单区域最多 `10000` 个对象，正文直出默认阈值 `256 KiB`；状态变更单个 Value 固定上限 `64 KiB`；CLI 单条交互消息或整段管道输入默认上限 `1 MiB`；MCP 响应 SDK 接收上限 `16 MiB`，ACP 工具结果预览上限 `32 KiB`。
 - **会话历史与事务**：`SessionRunner` 独占提交授权。正常完成时 `SessionStore.Commit` 在同一事务写入待写历史（含此前连续中断记录）与暂存变更；提交期间阻塞的新普通输入留在有界 `InputCh`，控制事件继续响应；提交失败保留批次，只能通过 `/retry` 或 `_agentcore/retry_commit` 重试原批次，不重跑模型或工具。
-- **步骤隔离与中断**：同一步 `ACTING` 工具读取相同的步骤前快照；写工具只返回 `StateMutation` 提案，在 `OBSERVING` 按模型原始调用下标顺序合并，同对象后续冲突写显式报错。用户中断丢弃暂存变更并附撤销说明，对话记录留在 `SessionHistory` 供下一轮使用并在后续完成时批量落盘。
-- **审批续跑与子任务生命周期**：`Checkpoint` 保存未合并提案、已通过调用、基准版本、预算与委派槽位，每次挂起生成新 `CheckpointRef` 并以 `Consume` 防止重复恢复。子 Agent 审批由主 Agent 展示并沿委派关系回传，部分审批不授权兄弟任务；主轮次持有 `turn.ServiceContinuationLifetime`，进程重启从 `EventLog` 和工具完成记录恢复已落盘消息，不自动续跑旧进程遗留的 `Checkpoint`。
+- **步骤隔离与中断**：同一步 `ACTING` 工具读取相同的步骤前快照；写工具只返回 `StateMutation` 提案，在 `OBSERVING` 按模型原始调用下标顺序合并，同对象后续冲突写显式报错。用户中断丢弃暂存变更并附撤销说明，会话先保存中断历史，再接收下一轮输入。
+- **审批续跑与子任务生命周期**：`Checkpoint` 保存未合并提案、已通过调用、基准版本、预算与委派槽位，每次挂起生成新 `CheckpointRef` 并以 `Consume` 防止重复恢复。子 Agent 审批由主 Agent 展示并沿委派关系回传，部分审批不授权兄弟任务；主轮次持有 `turn.ServiceContinuationLifetime`，进程重启从 `EventLog` 和模型响应记录恢复已落盘消息，不自动续跑旧进程遗留的 `Checkpoint`。
 - **环境取消与计费**：路由层在读取阶段全程监听取消信号，超时或中断时异步触发 `NotifyCancel`（带唯一作用域修饰的远端 `CallID`）并立即释放 Core 协程。流式 `Usage` 仅在最终汇总时扣减一次，子 Agent 扣减沿父账本向上穿透，不重复扣费。
 
 </details>
@@ -451,7 +458,7 @@ go test -race -v ./...
 测试覆盖范围包括：
 - **内核纵轴 (`pkg/kernel`)**：`RunContext` 取消与回收分离、原因保留与超时传播、子先于父 LIFO 回收、并发 `Fork/Effect/Dispose` 无死锁、分层原子预算熔断、洋葱 Hook 顺序与 panic 隔离，以及 OpenTelemetry Span 父子关系。
 - **基础与服务层 (`pkg/foundation`, `pkg/service`)**：SQLite 事务回滚与重开恢复、状态版本冲突、`Checkpoint` 并发单次消费、结果存档配额与 UTF-8 分页、SSE 断流与排队取消、Schema 校验、大结果流式有界转存与跨块脱敏、Env 0 权限与防伪造控制载荷。
-- **控制与编排 (`pkg/control`)**：多工具并发逆序完成后的结果保序、单工具超时隔离、`<100ms` 中断退出与 `NotifyCancel`、连续中断后合并批量落盘、部分审批/拒批续跑、`MaxSteps` 协议闭环、同一步写冲突、慢提交背压与保存重试、子 Agent 工具权限与深度限制、预算向上穿透、级联取消与嵌套审批转交。
+- **控制与编排 (`pkg/control`)**：多工具并发逆序完成后的结果保序、单工具超时隔离、`<100ms` 中断退出与 `NotifyCancel`、逐次中断保存、部分审批/拒批续跑、`MaxSteps` 协议闭环、同一步写冲突、慢提交背压与保存重试、子 Agent 工具权限与深度限制、预算向上穿透、级联取消与嵌套审批转交。
 - **宿主与协议 (`internal/host`, `cmd/agent`)**：Go 进程内并发会话与唯一 Actor、CLI 交互/管道/按编号审批/历史查看、真实子进程在 stdin 阻塞下响应 `SIGINT`/`SIGTERM` 有序退出、ACP v1 stdio 协议及取消竞态、MCP stdio/HTTP/Transport 接入与凭证隔离。
 
 ### 付费真实模型冒烟测试（默认跳过）

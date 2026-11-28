@@ -41,7 +41,7 @@ func MatchesApproval(cp storage.Checkpoint, d kernel.ApprovalDecision) bool {
 
 func (e *execution) suspend() Result {
 	m := e.ctx.Metadata()
-	cp := storage.Checkpoint{Ref: kernel.CheckpointRef{ID: newID(), SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, Step: int(e.steps)}, MaxSteps: e.limit, ToolNames: toolNames(e.tools), WritableCoreTools: copyutil.Clone(e.grants), BaseStateRevision: e.base.BaseRevision(), PendingMutations: e.buffer.PendingMutations(), LocalTranscript: e.buffer.Snapshot(), Budget: e.ctx.Budget.Snapshot(), Usage: e.usage, Status: storage.CheckpointSuspended, CreatedAt: time.Now(), Decisions: copyutil.Clone(e.decisions), Compaction: copyutil.Clone(e.compaction)}
+	cp := storage.Checkpoint{Ref: kernel.CheckpointRef{ID: newID(), SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, Step: int(e.steps)}, MaxSteps: e.limit, ToolNames: toolNames(e.tools), WritableCoreTools: copyutil.Clone(e.grants), BaseStateRevision: e.base.BaseRevision(), PendingMutations: e.buffer.PendingMutations(), LocalTranscript: e.buffer.Snapshot(), Budget: e.ctx.Budget.Snapshot(), Usage: e.usage, Status: storage.CheckpointSuspended, CreatedAt: time.Now(), Decisions: copyutil.Clone(e.decisions)}
 	var local []kernel.ApprovalPayload
 	for _, s := range e.slots {
 		switch {
@@ -144,10 +144,11 @@ func (r *runner) Resume(ctx *kernel.RunContext, req ResumeRequest) (result Resul
 		return badResult(ctx, storage.ErrCheckpointState)
 	}
 	e.buffer.Append(cp.LocalTranscript...)
+	// 挂起前已保存完整模型响应，续跑只写此后产生的消息。
+	e.savedPrefix = len(cp.LocalTranscript)
 	e.steps = int64(cp.Ref.Step)
 	e.usage = cp.Usage
 	e.resumeRef = cp.Ref
-	e.compaction = cp.Compaction
 	e.decisions = append(cp.Decisions, req.Decision)
 	e.router, err = e.router.Restrict(cp.ToolNames)
 	if err != nil {
@@ -180,10 +181,6 @@ func (r *runner) Resume(ctx *kernel.RunContext, req ResumeRequest) (result Resul
 				return e.abort(err)
 			}
 		}
-	}
-	if cp.Compaction != nil {
-		raw, _ := json.Marshal(cp.Compaction)
-		e.history.PendingEvents = append(e.history.PendingEvents, storage.PendingEvent{TurnID: m.TurnID, Kind: storage.EventCompaction, Payload: raw})
 	}
 	e.slots, err = checkpointSlots(cp)
 	if err != nil {
@@ -228,7 +225,6 @@ func InterruptResult(r Result, cause error) Result {
 	r.State = Aborted
 	r.Err = cause
 	r.Mutations = nil
-	r.Compaction = nil
 	r.FinalText = ""
 	r.Approvals = nil
 	r.Transcript = seal(r.Transcript, nil)

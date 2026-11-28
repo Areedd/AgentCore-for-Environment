@@ -247,7 +247,7 @@ func makeEvents(session string, seq int64, pending []PendingEvent) ([]Event, err
 	out := make([]Event, len(pending))
 	for i, e := range pending {
 		switch e.Kind {
-		case EventUserMessage, EventAssistantMessage, EventToolResult, EventCompaction, EventTurnMetrics, EventSystemNotice:
+		case EventUserMessage, EventAssistantMessage, EventToolResult, EventTurnMetrics, EventSystemNotice:
 		default:
 			return nil, ErrInvalid
 		}

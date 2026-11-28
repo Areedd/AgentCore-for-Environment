@@ -5,6 +5,7 @@ import "encoding/json"
 type HookPoint string
 
 const (
+	HookManageContext  HookPoint = "manage_context"
 	HookBeforeThink    HookPoint = "before_think"
 	HookBeforeToolCall HookPoint = "before_tool_call"
 	HookAfterToolCall  HookPoint = "after_tool_call"
@@ -62,6 +63,6 @@ type HookResult struct {
 	Err      error
 }
 
-// 各阶段的钩子载荷分别为 ChatRequest、ToolCallRequest 或 ToolObservation。前置钩子从根到叶执行，后置钩子从叶到根执行，同一作用域内按登记顺序执行。
+// 各阶段的钩子载荷分别为 contextproc.ContextInput、ChatRequest、ToolCallRequest 或 ToolObservation。前置钩子从根到叶执行，后置钩子从叶到根执行，同一作用域内按登记顺序执行。
 // panic 会转换为 HookAbort 错误，非空 Err 也会中止执行。中止或挂起都会停止后续钩子并保留最新载荷；只有 HookMutate 替换载荷，包括显式替换为 nil。
 type Hook func(ctx *RunContext, payload any) HookResult

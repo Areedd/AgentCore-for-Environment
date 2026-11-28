@@ -84,7 +84,6 @@ type Result struct {
 	FinalText  string
 	Checkpoint *storage.Checkpoint
 	Approvals  []kernel.ApprovalRequest
-	Compaction *storage.Compaction
 	Metrics    Metrics
 	Err        error
 }

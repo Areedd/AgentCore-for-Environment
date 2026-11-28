@@ -13,7 +13,20 @@ var (
 )
 
 func validHookPoint(point HookPoint) bool {
-	return point == HookBeforeThink || point == HookBeforeToolCall || point == HookAfterToolCall
+	return point == HookManageContext || point == HookBeforeThink || point == HookBeforeToolCall || point == HookAfterToolCall
+}
+
+// HasHooks 查询此作用域及其祖先是否安装了该类钩子，允许无扩展时省去载荷复制。
+func (s *RunContext) HasHooks(point HookPoint) bool {
+	for cur := s; cur != nil; cur = cur.parent {
+		cur.mu.Lock()
+		present := len(cur.hooks[point]) > 0
+		cur.mu.Unlock()
+		if present {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *RunContext) RegisterHook(point HookPoint, hook Hook) error {

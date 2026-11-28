@@ -134,7 +134,7 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 			}
 		}
 	}
-	a.contextOptions = contextproc.Options{SystemPrompt: cfg.SystemPrompt, ContextWindow: int64(cfg.ContextWindow), SoftThreshold: cfg.CompactionRatio, ToolResultTokenLimit: cfg.MaxToolResultContextTokens, Results: results}
+	a.contextOptions = contextproc.Options{SystemPrompt: cfg.SystemPrompt, ContextWindow: int64(cfg.ContextWindow), DropOldTurns: cfg.ContextDropTurns, ToolResultTokenLimit: cfg.MaxToolResultContextTokens, Results: results}
 	processor, err := contextproc.New(a.contextOptions)
 	if err != nil {
 		return nil, err

@@ -111,7 +111,7 @@ func (q *AsyncQueue) Stop() {
 }
 func (q *AsyncQueue) Wait() { q.workers.Wait() }
 
-func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRouter, output toolout.Processor, req kernel.ToolCallRequest, timeout time.Duration, stream gateway.Stream, launch <-chan bool) (string, error) {
+func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRouter, output toolout.Processor, req kernel.ToolCallRequest, timeout time.Duration, stream gateway.Stream) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := context.Cause(caller.StdCtx()); err != nil {
@@ -136,13 +136,6 @@ func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRout
 	go func() {
 		defer q.workers.Done()
 		defer scope.Dispose(nil)
-		// 先持久化接纳回执。写盘失败时可以明确保证外部调用尚未派发。
-		if !<-launch {
-			q.mu.Lock()
-			delete(q.running, taskID)
-			q.mu.Unlock()
-			return
-		}
 		id := newID()
 		o := asyncObservation(scope, router, output, req, id, after)
 		status := "completed"

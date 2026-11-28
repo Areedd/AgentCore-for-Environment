@@ -47,6 +47,7 @@ func parseOptions(args []string, stderr io.Writer) (host.Options, inputOptions, 
 	flags.Int64Var(&opts.Config.SessionBudget.MaxTokens, "session-max-tokens", opts.Config.SessionBudget.MaxTokens, "session token circuit-breaker threshold")
 	flags.Int64Var(&opts.Config.Model.MaxConcurrency, "model-concurrency", opts.Config.Model.MaxConcurrency, "maximum concurrent model requests")
 	flags.IntVar(&opts.Config.ContextWindow, "context-window", opts.Config.ContextWindow, "input/output context budget")
+	flags.IntVar(&opts.Config.ContextDropTurns, "context-drop-turns", opts.Config.ContextDropTurns, "old conversation turns to remove per batch when the window is exceeded (0 disables removal)")
 	flags.IntVar(&opts.MaxSessions, "max-sessions", opts.MaxSessions, "maximum admitted session IDs per process")
 	flags.DurationVar(&opts.ModelTimeout, "model-timeout", opts.ModelTimeout, "model request timeout")
 	flags.DurationVar(&opts.Config.ToolTimeout, "tool-timeout", opts.Config.ToolTimeout, "per-tool timeout")

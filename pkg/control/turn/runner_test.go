@@ -31,6 +31,25 @@ func TestMissingToolCallConsumesStepAndBudget(t *testing.T) {
 	}
 }
 
+func TestFinalWindowUsesBeforeThinkRequest(t *testing.T) {
+	f := ct.New(t, ct.Model(func(_ *kernel.RunContext, _ model.ChatRequest) (*model.ChatResponse, error) {
+		t.Error("oversized request reached model")
+		return ct.Finish("unexpected"), nil
+	}))
+	err := f.Session.RegisterHook(kernel.HookBeforeThink, func(_ *kernel.RunContext, payload any) kernel.HookResult {
+		request := payload.(model.ChatRequest)
+		request.MaxOutputTokens = 999900
+		return kernel.HookResult{Action: kernel.HookMutate, Payload: request}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := f.Run(t, f.Runner(t), f.Scope(1, 1))
+	if !errors.Is(result.Err, contextproc.ErrContextLimit) || result.Metrics.Steps != 0 {
+		t.Fatalf("expected window failure before inference, got %+v", result)
+	}
+}
+
 func TestTerminalBatchAndInvalidArgumentsCanBeCorrected(t *testing.T) {
 	var steps int
 	f := ct.New(t, ct.Model(func(_ *kernel.RunContext, req model.ChatRequest) (*model.ChatResponse, error) {

@@ -1,4 +1,4 @@
-// contextproc 包负责组装模型输入，并在保留原始历史的前提下压缩上下文。
+// contextproc 包负责组装模型输入，并在上下文管理钩子返回后检查窗口。
 package contextproc
 
 import (
@@ -15,6 +15,8 @@ type AssembleRequest struct {
 	MaxOutputTokens int64
 	History         ephemeral.HistorySnapshot
 	LocalBuffer     []kernel.Message
+	// Cache 属于本次 Turn 的执行协程。历史快照固定，LocalBuffer 只在尾部追加。
+	Cache *CandidateCache
 }
 
 type AssembledContext struct {
@@ -25,15 +27,13 @@ type AssembledContext struct {
 
 // Processor 不提供 EventLog 写入接口。Assemble 根据已校验的上下文选择组装稳定指令、历史及本轮消息。动态记忆、状态和环境列表通过 Env 0 按需读取，不注入指令前缀。
 // 工具结果正文总量超限时先存档，再在模型输入中使用有界预览和引用。保留原始历史及工具调用配对，读取结果页时复用原引用。
-// 预算估算须同时计算工具定义和消息，并为模型输出留出空间。待写及本轮消息仍可按 ID 访问，ThroughSeq 只覆盖已落盘前缀。自动转存无需立即写入 EventLog。
+// 预算估算须同时计算工具定义和消息，并为模型输出留出空间。待写及本轮消息仍可按 ID 访问，自动转存无需立即写入 EventLog。
 type Processor interface {
+	// Prepare 组装候选消息并执行上下文 Hook；FitWindow 在所有请求 Hook 结束后统一控制窗口。
+	Prepare(ctx *kernel.RunContext, req AssembleRequest) ([]kernel.Message, error)
+	FitWindow(ctx *kernel.RunContext, req AssembleRequest, messages []kernel.Message) (AssembledContext, error)
+	// Assemble 为直接调用方顺序执行 Prepare 和 FitWindow。
 	Assemble(ctx *kernel.RunContext, req AssembleRequest) (AssembledContext, error)
-	// ProposeCompaction 在低于软阈值时返回 nil。由会话 Actor 接纳压缩提案，不改写原始历史。文本摘要和按确定规则转存工具结果分别处理。
-	ProposeCompaction(ctx *kernel.RunContext, req AssembleRequest) (*storage.Compaction, error)
-}
-
-type Summarizer interface {
-	Summarize(ctx *kernel.RunContext, messages []kernel.Message) (string, error)
 }
 
 type TokenEstimator interface {
@@ -41,11 +41,13 @@ type TokenEstimator interface {
 }
 
 type Options struct {
-	SystemPrompt         string
-	ContextWindow        int64
-	SoftThreshold        float64 // 默认值为 0.75，取值须大于 0 且小于 1。
+	SystemPrompt  string
+	ContextWindow int64
+	// DropOldTurns 是工具正文转存后仍超限时，每批移出模型视图的旧 Turn 数。0 表示关闭。
+	DropOldTurns int
+
 	ToolResultTokenLimit int64
 	Results              storage.ResultStore
-	Summarizer           Summarizer
-	Estimator            TokenEstimator
+
+	Estimator TokenEstimator
 }

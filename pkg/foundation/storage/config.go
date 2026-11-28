@@ -15,7 +15,7 @@ import (
 )
 
 func DefaultConfig() Config {
-	return Config{Model: ModelConfig{MaxConcurrency: 4}, ToolTimeout: 30 * time.Second, MaxInlineToolOutputBytes: 256 << 10, MaxArchivedResultBytes: 16 << 20, MaxResultReadBytes: 64 << 10, MaxToolResultContextTokens: 16000, ResultArchiveQuotaBytes: 128 << 20, ContextWindow: 128000, CompactionRatio: 0.75, StreamQueueSize: 128, MaxDelegateDepth: 2, Policy: map[kernel.RiskLevel]kernel.HookAction{kernel.RiskLow: kernel.HookContinue, kernel.RiskMedium: kernel.HookContinue, kernel.RiskHigh: kernel.HookSuspend}}
+	return Config{Model: ModelConfig{MaxConcurrency: 4}, ToolTimeout: 30 * time.Second, MaxInlineToolOutputBytes: 256 << 10, MaxArchivedResultBytes: 16 << 20, MaxResultReadBytes: 64 << 10, MaxToolResultContextTokens: 16000, ResultArchiveQuotaBytes: 128 << 20, ContextWindow: 128000, ContextDropTurns: 1, StreamQueueSize: 128, MaxDelegateDepth: 2, Policy: map[kernel.RiskLevel]kernel.HookAction{kernel.RiskLow: kernel.HookContinue, kernel.RiskMedium: kernel.HookContinue, kernel.RiskHigh: kernel.HookSuspend}}
 }
 
 type AtomicConfig struct {
@@ -36,7 +36,7 @@ func NewConfigStore(initial Config) (*AtomicConfig, error) {
 // Current 返回独立副本，调用方无法借此修改已发布的映射表。
 func (s *AtomicConfig) Current() *Config { v := copyutil.Clone(*s.current.Load()); return &v }
 func validateConfig(c Config) error {
-	if c.Model.MaxConcurrency < 1 || c.ToolTimeout <= 0 || c.MaxInlineToolOutputBytes < 1 || c.MaxArchivedResultBytes < c.MaxInlineToolOutputBytes || c.MaxResultReadBytes < 4 || c.MaxToolResultContextTokens < 1 || c.ResultArchiveQuotaBytes < c.MaxArchivedResultBytes || c.ContextWindow < 1 || c.CompactionRatio <= 0 || c.CompactionRatio >= 1 || c.StreamQueueSize < 1 || c.MaxDelegateDepth < 0 || c.SessionBudget.MaxTokens < 0 || c.SessionBudget.MaxSteps < 0 || c.TurnBudget.MaxTokens < 0 || c.TurnBudget.MaxSteps < 0 {
+	if c.Model.MaxConcurrency < 1 || c.ToolTimeout <= 0 || c.MaxInlineToolOutputBytes < 1 || c.MaxArchivedResultBytes < c.MaxInlineToolOutputBytes || c.MaxResultReadBytes < 4 || c.MaxToolResultContextTokens < 1 || c.ResultArchiveQuotaBytes < c.MaxArchivedResultBytes || c.ContextWindow < 1 || c.ContextDropTurns < 0 || c.StreamQueueSize < 1 || c.MaxDelegateDepth < 0 || c.SessionBudget.MaxTokens < 0 || c.SessionBudget.MaxSteps < 0 || c.TurnBudget.MaxTokens < 0 || c.TurnBudget.MaxSteps < 0 {
 		return ErrInvalid
 	}
 	for risk, action := range c.Policy {

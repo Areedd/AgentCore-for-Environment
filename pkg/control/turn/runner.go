@@ -73,12 +73,12 @@ type execution struct {
 	asyncOffered bool
 	model        model.ModelProvider
 	processor    contextproc.Processor
+	candidates   contextproc.CandidateCache
 	tools        []kernel.ToolDefinition
 	grants       []string
 	limit, steps int64
 	usage        kernel.Usage
 	start        time.Time
-	compaction   *storage.Compaction
 	decisions    []kernel.ApprovalDecision
 	slots        []toolSlot
 	resumeRef    kernel.CheckpointRef
@@ -198,7 +198,6 @@ func (e *execution) result(state State, err error, final string) Result {
 	r := Result{SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, State: state, Err: err, FinalText: final, BaseStateRevision: e.base.BaseRevision(), Transcript: e.buffer.Snapshot(), Metrics: Metrics{Steps: e.steps, Usage: e.usage, Duration: time.Since(e.start)}}
 	if state == Completed {
 		r.Mutations = e.buffer.PendingMutations()
-		r.Compaction = copyutil.Clone(e.compaction)
 	}
 	return r
 }
@@ -259,26 +258,12 @@ func (e *execution) loop() Result {
 			}
 		}
 		assemble := contextproc.AssembleRequest{Instructions: toolInstructions, State: e.state, History: e.history, LocalBuffer: e.buffer.Snapshot(), Tools: tools, MaxOutputTokens: e.r.deps.MaxOutputTokens}
-		if e.compaction == nil {
-			proposal, err := e.processor.ProposeCompaction(e.ctx, assemble)
-			if err != nil {
-				return e.abort(err)
-			}
-			if proposal != nil {
-				e.compaction = proposal
-				raw, err := json.Marshal(proposal)
-				if err != nil {
-					return e.abort(err)
-				}
-				e.history.PendingEvents = append(e.history.PendingEvents, storage.PendingEvent{TurnID: e.ctx.Metadata().TurnID, Kind: storage.EventCompaction, Payload: raw})
-				assemble.History = e.history
-			}
-		}
-		input, err := e.processor.Assemble(e.ctx, assemble)
+		assemble.Cache = &e.candidates
+		messages, err := e.processor.Prepare(e.ctx, assemble)
 		if err != nil {
 			return e.abort(err)
 		}
-		request := model.ChatRequest{Messages: input.Messages, Tools: tools, MaxOutputTokens: e.r.deps.MaxOutputTokens, RequireTool: true}
+		request := model.ChatRequest{Messages: messages, Tools: tools, MaxOutputTokens: e.r.deps.MaxOutputTokens, RequireTool: true}
 		hook := e.ctx.RunHooks(kernel.HookBeforeThink, request)
 		if hook.Action == kernel.HookAbort || hook.Action == kernel.HookSuspend {
 			return e.abort(hookError(hook, "thinking hook stopped the turn"))
@@ -309,6 +294,12 @@ func (e *execution) loop() Result {
 				return e.abort(fmt.Errorf("required turn tool is missing: %s", name))
 			}
 		}
+		assemble.Tools, assemble.MaxOutputTokens = request.Tools, request.MaxOutputTokens
+		input, err := e.processor.FitWindow(e.ctx, assemble, request.Messages)
+		if err != nil {
+			return e.abort(err)
+		}
+		request.Messages = input.Messages
 		if err = e.ctx.Budget.ConsumeSteps(1); err != nil {
 			return e.abort(err)
 		}
@@ -349,6 +340,9 @@ func (e *execution) loop() Result {
 			seen[call.ID] = true
 		}
 		e.buffer.Append(message)
+		if err := e.saveResponse(); err != nil {
+			return e.abort(err)
+		}
 		if chargeErr != nil {
 			return e.abort(chargeErr)
 		}
@@ -380,13 +374,9 @@ func (e *execution) loop() Result {
 			}
 		}
 		if mixedTerminal {
-			prefix := e.buffer.Snapshot()
 			for i := range e.slots {
 				e.slots[i].messageID = newID()
 				e.fail(&e.slots[i], errors.New("batch not executed: call finish or fail alone"))
-				if err := e.saveObservation(prefix, &e.slots[i]); err != nil {
-					return e.abort(err)
-				}
 			}
 		} else {
 			if err := e.act(input.EstimatedInputTokens, nil); err != nil {

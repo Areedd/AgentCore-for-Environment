@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +22,85 @@ func contextFixture(t *testing.T) (*kernel.RunContext, *storage.FileResults) {
 		t.Fatal(err)
 	}
 	return scope, results
+}
+
+type pinnedView struct {
+	storage.StateView
+	pins []string
+}
+
+func (v pinnedView) Selection() kernel.ContextSelection {
+	return kernel.ContextSelection{PinnedMessageIDs: v.pins}
+}
+
+func TestWindowSpillsThenDropsWholeTurnsInConfiguredBatches(t *testing.T) {
+	scope, results := contextFixture(t)
+	scope = scope.Fork(kernel.ScopeOptions{Metadata: kernel.ScopeMetadata{Kind: kernel.ScopeTurn, TurnID: 9}})
+	req := AssembleRequest{Cache: &CandidateCache{}, State: pinnedView{pins: []string{"pin"}}, History: ephemeral.HistorySnapshot{SessionID: "s"}}
+	add := func(turn uint64, kind storage.EventKind, m kernel.Message) {
+		t.Helper()
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.History.PendingEvents = append(req.History.PendingEvents, storage.PendingEvent{TurnID: turn, Kind: kind, Payload: raw})
+	}
+	add(1, storage.EventUserMessage, kernel.Message{ID: "pin", Role: kernel.RoleUser, Content: "pinned"})
+	add(2, storage.EventUserMessage, kernel.Message{ID: "old", Role: kernel.RoleUser, Content: strings.Repeat("x", 400)})
+	add(3, storage.EventAssistantMessage, kernel.Message{ID: "call", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "old-call", Name: "db.read"}}})
+	add(3, storage.EventToolResult, kernel.Message{ID: "obs", Role: kernel.RoleTool, ToolCallID: "old-call", Content: "ok"})
+	add(4, storage.EventUserMessage, kernel.Message{ID: "recent", Role: kernel.RoleUser, Content: "recent"})
+	req.LocalBuffer = []kernel.Message{
+		{ID: "now", Role: kernel.RoleUser, Content: "go"},
+		{ID: "request", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "current-call", Name: "db.read"}}},
+		{ID: "long", Role: kernel.RoleTool, ToolCallID: "current-call", Content: strings.Repeat("z", 2000)},
+	}
+	p, err := New(Options{ContextWindow: 650, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := p.Prepare(scope, req)
+	if err != nil || len(candidate) != 9 || len(candidate[8].Content) != 2000 {
+		t.Fatalf("invalid candidate: %d messages, %v", len(candidate), err)
+	}
+	larger, err := New(Options{ContextWindow: 1500, ToolResultTokenLimit: 550, DropOldTurns: 2, Results: results})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneShot := req
+	oneShot.Cache = nil
+	spilled, err := larger.Assemble(scope, oneShot)
+	if err != nil || len(spilled.Messages) != len(candidate) || spilled.Messages[8].Result == nil {
+		t.Fatalf("spill should preserve all turns: %v, %v", spilled, err)
+	}
+	out, err := p.FitWindow(scope, req, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(ms []kernel.Message) []string {
+		var keys []string
+		for _, m := range ms {
+			keys = append(keys, m.ID)
+		}
+		return keys
+	}
+	want := []string{"__core_system__", "pin", "recent", "now", "request", "long"}
+	if !slices.Equal(ids(out.Messages), want) || out.Messages[5].Result == nil || out.Messages[5].Result.ID != spilled.Messages[8].Result.ID || out.Messages[5].ToolCallID != "current-call" {
+		t.Fatalf("window result: %v, archives %v", ids(out.Messages), out.ArchivedResults)
+	}
+	if len(candidate[8].Content) != 2000 || candidate[8].Result != nil {
+		t.Fatal("window modified original candidate")
+	}
+	req.LocalBuffer = append(req.LocalBuffer, kernel.Message{ID: "more", Role: kernel.RoleAssistant, Content: "continue"})
+	next, err := p.Prepare(scope, req)
+	if err != nil || !slices.Equal(ids(next), append(want, "more")) || next[5].Result == nil {
+		t.Fatalf("incremental candidate: %v, %v", ids(next), err)
+	}
+	req.State = pinnedView{pins: []string{"pin", "obs"}}
+	next, err = p.Prepare(scope, req)
+	if err != nil || !slices.Contains(ids(next), "call") || !slices.Contains(ids(next), "obs") {
+		t.Fatalf("pinned turn missing: %v, %v", ids(next), err)
+	}
 }
 func TestAggregateSpillPreservesHistoryPairsAndReusesIDs(t *testing.T) {
 	scope, results := contextFixture(t)
@@ -65,35 +145,65 @@ func TestContextCountsToolsOutputAndRetainsUnpersistedMessages(t *testing.T) {
 	}
 }
 
-type summarizer struct{ seen []kernel.Message }
-
-func (s *summarizer) Summarize(_ *kernel.RunContext, ms []kernel.Message) (string, error) {
-	s.seen = ms
-	return "earlier facts", nil
-}
-func TestCompactionCoversOnlyDurablePrefix(t *testing.T) {
+// 超限输入先交给上层；调整后的输入仍须通过窗口检查，原始历史必须保留。
+func TestContextHookBeforeWindowCheck(t *testing.T) {
 	scope, results := contextFixture(t)
-	summary := &summarizer{}
-	p, _ := New(Options{SystemPrompt: "system", ContextWindow: 1000, ToolResultTokenLimit: 500, Results: results, Summarizer: summary})
-	hist := ephemeral.HistorySnapshot{SessionID: "s", PersistedSeq: 2}
-	for i, role := range []kernel.Role{kernel.RoleUser, kernel.RoleAssistant} {
-		raw, _ := json.Marshal(kernel.Message{ID: string(rune('a' + i)), Role: role, Content: strings.Repeat("x", 500)})
-		hist.PersistedEvents = append(hist.PersistedEvents, storage.Event{SessionID: "s", Seq: int64(i + 1), Kind: storage.EventAssistantMessage, Payload: raw})
+	p, err := New(Options{SystemPrompt: "system", ContextWindow: 300, ToolResultTokenLimit: 200, Results: results})
+	if err != nil {
+		t.Fatal(err)
 	}
-	pending, _ := json.Marshal(kernel.Message{ID: "pending", Role: kernel.RoleUser, Content: "must retain"})
-	hist.PendingEvents = []storage.PendingEvent{{Kind: storage.EventUserMessage, Payload: pending}}
-	req := AssembleRequest{History: hist}
-	proposal, err := p.ProposeCompaction(scope, req)
-	if err != nil || proposal == nil || proposal.ThroughSeq != 2 || len(summary.seen) != 2 {
-		t.Fatal(proposal, err)
+	raw, _ := json.Marshal(kernel.Message{ID: "old", Role: kernel.RoleUser, Content: strings.Repeat("x", 500)})
+	req := AssembleRequest{History: ephemeral.HistorySnapshot{SessionID: "s", PersistedSeq: 1, PersistedEvents: []storage.Event{{Seq: 1, Kind: storage.EventUserMessage, Payload: raw}}}, LocalBuffer: []kernel.Message{{ID: "new", Role: kernel.RoleUser, Content: "continue"}}}
+	if _, err = p.Assemble(scope, req); !errors.Is(err, ErrContextLimit) {
+		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(proposal)
-	req.History.PendingEvents = append(req.History.PendingEvents, storage.PendingEvent{Kind: storage.EventCompaction, Payload: raw})
+	if err = scope.RegisterHook(kernel.HookManageContext, func(_ *kernel.RunContext, payload any) kernel.HookResult {
+		view := payload.(ContextInput)
+		if view.EstimatedInputTokens <= view.ContextWindow {
+			t.Fatal("unexpected size")
+		}
+		view.Messages[1] = kernel.Message{ID: "summary", Role: kernel.RoleUser, Content: "earlier facts"}
+		return kernel.HookResult{Action: kernel.HookMutate, Payload: view}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	out, err := p.Assemble(scope, req)
-	if err != nil || len(out.Messages) != 3 || out.Messages[2].ID != "pending" {
+	if err != nil || len(out.Messages) != 3 || out.Messages[1].ID != "summary" || out.Messages[2].ID != "new" {
 		t.Fatal(out, err)
 	}
-	if len(hist.PersistedEvents) != 2 {
-		t.Fatal("compaction deleted history")
+	ms, err := ephemeral.Messages(req.History, nil)
+	if err != nil || len(ms) != 1 || len(ms[0].Content) != 500 {
+		t.Fatal("history changed", err)
+	}
+}
+
+// 旧库中的摘要事件只作为历史元数据保留；原始消息始终可供新策略读取。
+func TestLegacySummaryDoesNotHideOriginalMessages(t *testing.T) {
+	scope, results := contextFixture(t)
+	p, err := New(Options{ContextWindow: 1000, ToolResultTokenLimit: 500, Results: results})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(kernel.Message{ID: "old", Role: kernel.RoleUser, Content: "original"})
+	req := AssembleRequest{History: ephemeral.HistorySnapshot{SessionID: "s", PersistedSeq: 2, PersistedEvents: []storage.Event{
+		{Seq: 1, Kind: storage.EventUserMessage, Payload: raw},
+		{Seq: 2, Kind: "compaction", Payload: json.RawMessage(`{"summary":"legacy","through_seq":1}`)},
+	}}}
+	out, err := p.Assemble(scope, req)
+	if err != nil || len(out.Messages) != 2 || out.Messages[1].Content != "original" {
+		t.Fatal(out, err)
+	}
+}
+
+func TestContextHookCannotSplitToolPairOrDiscardInstructions(t *testing.T) {
+	msgs := []kernel.Message{{ID: "system", Role: kernel.RoleSystem}, {ID: "call", Role: kernel.RoleAssistant, ToolCalls: []kernel.ToolCall{{ID: "x", Name: "env.read"}}}, {ID: "result", Role: kernel.RoleTool, ToolCallID: "x"}}
+	if err := validateContext(msgs, msgs[:2], nil); err == nil {
+		t.Fatal("orphaned call accepted")
+	}
+	if err := validateContext(msgs, msgs[1:], nil); err == nil {
+		t.Fatal("missing instructions accepted")
+	}
+	if err := validateContext(msgs, msgs[:1], []string{"result"}); err == nil {
+		t.Fatal("pinned result removed")
 	}
 }

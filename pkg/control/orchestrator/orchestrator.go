@@ -240,9 +240,6 @@ func (o *orchestrator) run(caller *kernel.RunContext, inv invocation, entry *con
 	}()
 	child := inv.Scope.Fork(options)
 	defer child.Dispose(nil)
-	if err = turn.BindDelegationProgress(child, inv.Scope, inv.LocalMessages, inv.History); err != nil {
-		return out, err
-	}
 	stopCall := context.AfterFunc(caller.StdCtx(), func() { child.Cancel(context.Cause(caller.StdCtx())) })
 	defer stopCall()
 	stopLife := context.AfterFunc(entry.lifetime, func() { child.Cancel(context.Cause(entry.lifetime)) })

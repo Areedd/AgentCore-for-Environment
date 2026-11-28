@@ -140,10 +140,14 @@ func TestACPStreamingApprovalAndPersistence(t *testing.T) {
 	if !strings.Contains(string(m.Result), "cancelled") {
 		t.Fatalf("cancel: %+v", m)
 	}
+	saved := false
 	for _, msg := range eventMessages(t, h.history(t, id)) {
 		if msg.Role == kernel.RoleUser && msg.Content == "wait" {
-			t.Fatal("interrupted turn persisted immediately")
+			saved = true
 		}
+	}
+	if !saved {
+		t.Fatal("cancelled turn not persisted")
 	}
 	acpPrompt(t, p, "p4", id, "hello again")
 	m, _ = p.UntilID(t, "p4")

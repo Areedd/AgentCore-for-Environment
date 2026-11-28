@@ -129,8 +129,8 @@ func TestSessionDemoInterruptBatchAndRestart(t *testing.T) {
 	waitFrame(t, frames, "state", "ACTING")
 	h.send(t, "s", gateway.Event{Kind: gateway.EventInterrupt})
 	waitFrame(t, frames, "interrupted", "")
-	if got := len(h.history(t, "s")); got != len(first) {
-		t.Fatal("interrupt wrote history immediately")
+	if got := len(h.history(t, "s")); got <= len(first) {
+		t.Fatal("interrupt did not persist history")
 	}
 	h.input(t, "s", "continue")
 	waitFrame(t, frames, "completed", "Demo complete.")
