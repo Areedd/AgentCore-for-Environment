@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/Areedd/AgentCore-for-Environment/internal/host/localshell"
 	"github.com/Areedd/AgentCore-for-Environment/internal/host/mcpclient"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/control/turn"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
@@ -20,12 +21,16 @@ import (
 type sessionBinding struct {
 	router    toolrouter.ToolRouter
 	processor contextproc.Processor
+	cwd       string
 }
 
 func (a *App) configureSession(scope *kernel.RunContext) error {
 	a.bindingsMu.Lock()
 	binding, ok := a.bindings[scope.Metadata().SessionID]
 	a.bindingsMu.Unlock()
+	if err := localshell.Bind(scope, binding.cwd); err != nil {
+		return err
+	}
 	if !ok {
 		return nil
 	}
@@ -105,7 +110,7 @@ func (a *App) PrepareACPSession(ctx context.Context, id string, req acp.NewSessi
 	if len(a.bindings) >= a.options.MaxSessions {
 		return gateway.ErrSessionLimit
 	}
-	a.bindings[id] = sessionBinding{effective, processor}
+	a.bindings[id] = sessionBinding{router: effective, processor: processor, cwd: req.Cwd}
 	for _, client := range clients {
 		a.connections = append(a.connections, client)
 	}

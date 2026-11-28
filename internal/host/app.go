@@ -1,4 +1,4 @@
-// host 包负责装配 Core 和管理进程级资源。工作区、shell、容器及业务执行由外部环境负责。MCP 适配器只管理协议连接和直接启动的 stdio 服务子进程。
+// host 包负责装配 Core、本机命令环境和进程级资源。MCP 适配器管理协议连接和直接启动的 stdio 服务子进程。
 package host
 
 import (
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Areedd/AgentCore-for-Environment/internal/demo"
+	"github.com/Areedd/AgentCore-for-Environment/internal/host/localshell"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/control/orchestrator"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/control/session"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/control/turn"
@@ -110,6 +111,9 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	}
 	router := toolrouter.New()
 	a.router = router
+	if err = router.RegisterEnvironment(ctx, localshell.Environment{}); err != nil {
+		return nil, err
+	}
 	// 先于 Manager 登记清理函数，使连接在所有会话和工具任务退出后才关闭。
 	root.Effect(a.closeConnections)
 	env, err := demo.NewEnvironment()

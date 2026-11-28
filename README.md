@@ -164,6 +164,14 @@ cp .env.example .env
 go run ./cmd/agent --tools demo.echo --max-steps 2 --max-output-tokens 128 --max-tokens 4000
 ```
 
+### 默认本地环境 `local.shell`
+
+在 CLI 中输入「请用本地命令行执行 `pwd`」，模型可以调用 `local.shell`。工具参数为 `{"command":"pwd"}`。CLI 显示具体命令和审批编号，输入 `/approve N` 后由本机的 `/bin/sh` 执行。可用 `go run ./cmd/agent --tools local.shell` 仅开放本地命令和轮次控制工具。
+
+首次调用从 CLI 进程当时的工作目录开始；ACP 会话使用 `session/new.cwd`。例如第一次执行 `cd internal && pwd`，第二次执行 `ls` 会列出 `internal`。同一会话串行执行命令，分别保存各会话的工作目录。目录只保存在进程内存中，重启后重新取初始目录。每次调用使用新的非交互 shell，局部变量和函数只在该次命令中有效。
+
+返回 JSON 包含最终目录 `cwd`、合并的标准输出和错误输出 `output`、退出码 `exit_code`、截断标志 `truncated`。工具最多捕获 1 MiB 输出。命令以当前系统用户的权限运行，可按系统权限访问工作目录以外的路径；创建和修改文件直接作用于本机。中断或超时会取消当前前台命令组，已完成的文件操作继续有效。
+
 <details>
 <summary>查看完整 CLI 参数说明（定义于 <code>cmd/agent/main.go</code>）</summary>
 
