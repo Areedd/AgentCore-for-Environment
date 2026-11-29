@@ -9,6 +9,7 @@
 [![MCP Go SDK](https://img.shields.io/badge/MCP%20Go%20SDK-v1.8.0-10B981?style=flat-square)](internal/host/mcpclient/client.go)
 [![Storage SQLite](https://img.shields.io/badge/Storage-Pure--Go%20SQLite-0EA5E9?style=flat-square)](pkg/foundation/storage/sqlite.go)
 [![Observability OTel](https://img.shields.io/badge/Observability-OpenTelemetry-F59E0B?style=flat-square)](pkg/kernel/scope.go)
+[![License](https://img.shields.io/badge/License-Apache%202.0-2563EB?style=flat-square)](LICENSE)
 
 <p align="center">
   <a href="#-为什么选择-agentcore-for-environment">核心特性</a> •
@@ -259,6 +260,7 @@ func main() {
 ```text
 AgentCore-for-Environment/
 ├── README.md                            # 项目总览与快速入门
+├── LICENSE                              # Apache License 2.0 开源协议
 ├── SPEC.md / DESIGN.md                  # 工程规范基线与架构设计说明
 ├── Docs/                                # 面向使用与二次开发的完整文档中心
 ├── .env.example                         # 字面量环境配置示例
@@ -334,3 +336,9 @@ AGENT_LIVE_TEST=1 AGENT_LIVE_ENV_FILE="$PWD/.env" \
 3. **禁止持锁执行回调**：执行 `Effect`、触发 `Hook`、调用子节点 `Dispose` 或写外部存储前必须先释放互斥锁。
 4. **禁止阻塞外层 Actor**：`SessionRunner.RunMainLoop()` 内严禁同步 I/O、Sleep 或重计算。
 5. **禁止越界管环境**：`pkg/` Core 代码中严禁出现 `os/exec`、容器 SDK 或工具临时文件清理逻辑；外部进程管理仅限宿主适配层（如 `internal/host/localshell` 与 `internal/host/mcpclient`）。
+
+---
+
+## 📄 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 协议开源。
