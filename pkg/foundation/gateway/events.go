@@ -26,6 +26,9 @@ func ValidateEvent(e Event) error {
 	if err := ValidateSessionID(e.SessionID); err != nil {
 		return err
 	}
+	if e.Preset != "" && (e.Kind != EventUserMessage || ValidateSessionID(e.Preset) != nil) {
+		return ErrInvalidEvent
+	}
 	switch e.Kind {
 	case EventUserMessage:
 		m := e.Message

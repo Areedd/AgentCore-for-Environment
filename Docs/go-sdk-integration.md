@@ -2,15 +2,14 @@
 
 本文面向需要在 Go 程序中嵌入 Agent Core、编写自定义外部环境、注册生命周期 Hook 或定制模型与上下文策略的开发者。
 
-> 代码依据：`internal/host/app.go`、`pkg/kernel/`、`pkg/foundation/gateway/`、`pkg/foundation/model/`、`pkg/foundation/storage/`、`pkg/service/`、`pkg/control/`。
+> 代码依据见 `pkg/agentcore/`、`internal/host/app.go`、`pkg/kernel/`、`pkg/foundation/`、`pkg/service/`、`pkg/control/`。
 
 ---
 
 ## 1. 模块导入边界说明
 
-在 Go 模块规则下：
-- **本仓库内部代码**可以直接导入 `internal/host` 使用开箱即用的 `host.Open` 装配器。
-- **外部 Go 模块**无法导入 `internal/` 下的包，但可以直接组合以下公开包自由装配自己的宿主：
+外部 Go 模块通过 `pkg/agentcore` 启动默认宿主，也可组合以下公开包自行装配。
+
   - `pkg/kernel`（作用域、预算、Hook、共享协议类型）
   - `pkg/foundation/gateway`、`pkg/foundation/gateway/acp`、`pkg/foundation/storage`、`pkg/foundation/ephemeral`、`pkg/foundation/model`
   - `pkg/service/contextproc`、`pkg/service/toolin`、`pkg/service/toolrouter`、`pkg/service/toolout`、`pkg/service/governance`
@@ -18,7 +17,7 @@
 
 ---
 
-## 2. 快速嵌入示例（基于 `internal/host`）
+## 2. 快速嵌入示例
 
 下面演示如何打开宿主、订阅实时事件流、提交用户消息、处理高风险审批并优雅停机：
 
@@ -29,41 +28,43 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/Areedd/AgentCore-for-Environment/internal/host"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/agentcore"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
 )
 
 func main() {
 	ctx := context.Background()
-	opts := host.DefaultOptions()
+	opts := agentcore.DefaultOptions()
 	opts.Demo = true
 	opts.DataDir = "./data-sdk"
 
-	app, err := host.Open(ctx, opts, host.Dependencies{})
+	app, err := agentcore.NewHost(ctx, opts, agentcore.Dependencies{})
 	if err != nil {
 		panic(err)
 	}
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
 		defer cancel()
-		_ = app.Shutdown(stopCtx, kernel.ErrShutdown)
+		_ = app.Close(stopCtx)
 		<-app.Done() // Done() 才是宿主全部资源回收完成的真正屏障
 	}()
 
-	sessionID := "demo"
+	session, err := app.Session("demo")
+	if err != nil {
+		panic(err)
+	}
 	// 必须先订阅事件流，再提交消息（实时流不回放历史）
-	sub, err := app.Stream.Subscribe(ctx, sessionID)
+	sub, err := session.Subscribe(ctx)
 	if err != nil {
 		panic(err)
 	}
 	defer sub.Close()
 
 	// 提交一条会触发 demo.confirm 审批的消息
-	if err := app.Manager.Submit(ctx, gateway.Event{
-		Kind:      gateway.EventUserMessage,
-		SessionID: sessionID,
-		Message:   &kernel.Message{Role: kernel.RoleUser, Content: "please approve"},
+	if err := session.Submit(ctx, gateway.Event{
+		Kind:    gateway.EventUserMessage,
+		Message: &kernel.Message{Role: kernel.RoleUser, Content: "please approve"},
 	}); err != nil {
 		panic(err)
 	}
@@ -80,9 +81,8 @@ func main() {
 			for _, call := range frame.Approval.Calls {
 				ids = append(ids, call.CallID)
 			}
-			_ = app.Manager.Submit(ctx, gateway.Event{
-				Kind:      gateway.EventApprove,
-				SessionID: sessionID,
+			_ = session.Submit(ctx, gateway.Event{
+				Kind: gateway.EventApprove,
 				Approval: &gateway.ApprovalDecision{
 					Source:   frame.Approval.Source,
 					CallIDs:  ids,
@@ -106,17 +106,48 @@ func main() {
 > 若要在外部 Go 模块中自行装配（不导入 `internal/host`），可直接参考 [`internal/host/app.go`](../internal/host/app.go) 的构造顺序：
 > `kernel.NewRoot` → `storage.NewSQLiteStore` + `storage.NewFileResults` → `gateway.NewStream` → `toolrouter.New` → `model.NewOpenAI` → `contextproc.New` → `toolout.New` → `turn.New` → `orchestrator.New` → `toolrouter.NewCoreEnv` → `router.RegisterCore` → 注册 `BudgetGuard` / `PolicyGuard` Hook → `session.NewManager`。
 
+### 2.1 运行期间撤销环境访问
+
+- `session.RevokeEnvironment(ctx, "orders")` 撤销已接纳会话对该环境的访问。默认宿主将决定存入 SQLite，重开会话时恢复。自定义会话存储可实现 `storage.EnvironmentRevocationStore`。
+- `session.Turn(frame.TurnID).RevokeEnvironment(ctx, "orders")` 只撤销指定活跃或挂起轮次及其后代的访问。已结束的轮次返回 `agentcore.ErrTurnNotActive`。
+- `Dependencies.ConfigureSession` 可用 `agentcore.RegisterPostToolObserver` 安装类型化后置 Hook。Hook 根据调用和观测作出决定，再通过 `agentcore.RevokeTurnEnvironment(callScope, "orders")` 撤销当前轮次的访问。
+
+新请求的工具清单会隐藏已撤销环境。同步调用、审批续跑和后台工具在派发时检查当前授权。已经获准派发的调用可正常收尾。撤销按环境注册名匹配，例如 `orders` 对应 `orders.lookup`。`core` 是保留控制环境，可选 `core.*` 工具可通过 `Options.AllowedTools` 配置。
+
+### 2.2 注册强类型插件
+
+用 `agentcore.NewRegistry()` 获取包含内置实现的注册表。注册名称在 Preset YAML 中引用。下面的守卫可进一步约束业务工具。
+
+```go
+registry := agentcore.NewRegistry()
+err := registry.RegisterToolGuard("confirm-orders", func(*kernel.RunContext) (plugin.ToolGuard, error) {
+    return plugin.GuardFunc(func(_ *kernel.RunContext, call plugin.ToolCall) plugin.GuardDecision {
+        if call.Request.Name == "orders.create" {
+            return plugin.GuardDecision{Action: plugin.RequireApproval, Reason: "确认创建订单"}
+        }
+        return plugin.GuardDecision{Action: plugin.Pass}
+    }), nil
+})
+if err != nil {
+    return err
+}
+```
+
+上例中的 `plugin` 来自 `pkg/plugin`。用 `agentcore.Dependencies{Registry: registry}` 创建宿主，并为 Preset 设置 `tool_guards: [confirm-orders]`。同一个注册表还提供 `RegisterPreStep`、`RegisterPostTool`、`RegisterEnvironment` 和 `RegisterActionSpace`。会话工厂可通过 `scope.StdCtx()` 感知取消，并用 `scope.Effect` 登记清理。后置插件可能被多个工具协程同时调用，共享状态需自行同步。
+
+调用 `host.OpenSession(id, agentcore.SessionOptions{Preset: "ptc"})` 选择配方，第一次提交用户输入时绑定。调用 `session.Close(ctx)` 等待当前会话的任务、环境连接与订阅完成回收。通过 `session.PluginEvents(ctx)` 查询改写审计记录。配置字段、行动空间和网关见 [装配与网关](assembly-and-gateways.md)。
+
 ---
 
 ## 3. Gateway 事件与输出帧参考
 
 ### 3.1 入站事件（`gateway.Event`）
 
-通过 `Manager.Submit(ctx, event)` 提交。**`Submit` 返回 `nil` 仅表示成功进入有界通道**，不代表执行或落盘已完成。
+通过 `Session.Submit(ctx, event)` 提交。自装宿主可直接调用 `Manager.Submit`。返回 `nil` 确认已进入有界队列，`completed` 帧确认轮次提交成功。
 
 | `Event.Kind` | 目标队列与容量 | 校验要求 | 用途 |
 | --- | --- | --- | --- |
-| `gateway.EventUserMessage` | `InputCh`（32） | `Message.Content` 非空白；`Role` 为空或 `user`；不允许伪造 `Name`/`ToolCalls`/`ToolCallID`/`Result` | 提交用户消息；仅该事件可为新 `SessionID` 创建 Actor |
+| `gateway.EventUserMessage` | `InputCh`（32） | `Message.Content` 非空白；`Role` 为空或 `user`；不允许伪造 `Name`/`ToolCalls`/`ToolCallID`/`Result` | 提交用户消息；该事件可为新 `SessionID` 创建 Actor，`Preset` 可选 |
 | `gateway.EventInterrupt` | `ControlCh`（8） | `Message == nil && Approval == nil` | 立即中断当前活跃 Turn |
 | `gateway.EventApprove` | `ControlCh`（8） | `Approval.Source.SessionID == SessionID` 且 `len(CallIDs) > 0` | 提交精准来源与调用 ID 的审批/拒绝决定 |
 | `gateway.EventRetryCommit` | `ControlCh`（8） | `Message == nil && Approval == nil` | 仅重试失败的保存批次，不重跑模型或工具 |
@@ -129,7 +160,7 @@ func main() {
 | `Frame.Kind` | 关键字段 | 触发时机 |
 | --- | --- | --- |
 | `"ready"` | `SessionID` | 会话 Actor 完成启动加载与崩溃恢复 |
-| `"turn_started"` | `TurnID`、`ExecutionID`、`Reason`（后台唤醒时为 `"async_result"`） | 新 Turn 或续跑开始前 |
+| `"turn_started"` | `TurnID`、`ExecutionID`、`Reason`（后台唤醒时为 `"async_result"`） | 新 Turn 开始前 |
 | `"state"` | `Content`（`THINKING`/`ACTING`/`OBSERVING`） | ReAct 状态切换 |
 | `"delta"` | `Content` | 模型流式文本增量 |
 | `"notify"` | `Content`、`Critical: true` | 模型调用 `core.notify` 或后台保存告警 |

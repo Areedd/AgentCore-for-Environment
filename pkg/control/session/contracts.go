@@ -79,6 +79,11 @@ type SessionRunner interface {
 // Shutdown 停止接纳新请求，并发请求各会话收尾，等待历史刷新和任务退出。调用方可能因超时提前返回，须等 Done 关闭后才能释放共享存储。
 type Manager interface {
 	Submit(ctx context.Context, event gateway.Event) error
+	CloseSession(ctx context.Context, sessionID string, cause error) error
+	// RevokeEnvironment persists a session-wide revocation before returning success.
+	RevokeEnvironment(ctx context.Context, sessionID, environment string) error
+	// RevokeTurnEnvironment targets the active or suspended turn with this ID.
+	RevokeTurnEnvironment(ctx context.Context, sessionID string, turnID uint64, environment string) error
 	Shutdown(ctx context.Context, cause error) error
 	Done() <-chan struct{}
 }
@@ -92,10 +97,12 @@ type ManagerOptions struct {
 }
 
 type ManagerDependencies struct {
-	// Configure 在会话 Actor 启动前绑定已装配好的服务。外部连接由宿主提前准备，此回调不得执行 I/O 或阻塞。
-	Configure   func(*kernel.RunContext) error
-	Turns       turn.TurnRunner
-	Store       storage.SessionStore
-	Checkpoints storage.CheckpointStore
-	Stream      gateway.Stream
+	// Configure binds scoped services before the actor starts.
+	Configure func(*kernel.RunContext) error
+	// ConfigurePreset selects, mounts and returns the name of the active preset.
+	ConfigurePreset func(*kernel.RunContext, string) (string, error)
+	Turns           turn.TurnRunner
+	Store           storage.SessionStore
+	Checkpoints     storage.CheckpointStore
+	Stream          gateway.Stream
 }

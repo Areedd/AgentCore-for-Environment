@@ -24,7 +24,7 @@ go build -o agentcore ./cmd/agent
 
 ### 传输层约定
 
-- **传输介质**：仅通过 `stdin` / `stdout` 通信，不开放任何网络监听端口。
+- **传输介质**：ACP 通过 `stdin` / `stdout` 通信，宿主可在 YAML 中另外启用 HTTP/SSE 或 Webhook 网关。
 - **消息格式**：UTF-8 编码、每行一个 JSON-RPC 2.0 对象（NDJSON），`stdout` 专用于协议输出。
 - **帧大小限制**：
   - 单条入站消息上限 `MaxMessageBytes = 1 MiB`（`1 << 20` 字节）。
@@ -119,6 +119,7 @@ go build -o agentcore ./cmd/agent
 
 校验与配额限制：
 - `cwd` 必须为存在的绝对目录路径。
+- AgentCore 支持可选的 `preset` 扩展字段。省略时使用宿主默认配方。若对应配方显式列出 `environments`，添加 `acp-mcp` 才会在工具路由中纳入客户端准备的 MCP 服务。也可由宿主在 YAML 独立声明 MCP 环境。 [装配与网关](assembly-and-gateways.md)
 - `mcpServers` 必须为非 `null` 数组（无 MCP 时传 `[]`），单会话最多 **16** 个 MCP 服务，服务名非空且不可重复。
 - 单次 `session/new` 准备超时 **30 秒**；支持通过 `$/cancel_request` 取消正在准备的请求（返回 `-32800`）。
 - 最多 **8** 个并发准备任务；总会话数受 `--max-sessions`（默认 `128`）限制。

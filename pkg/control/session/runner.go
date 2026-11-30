@@ -9,12 +9,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Areedd/AgentCore-for-Environment/internal/check"
 	"github.com/Areedd/AgentCore-for-Environment/internal/copyutil"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/control/turn"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/ephemeral"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolrouter"
 )
 
 type stopRequest struct {
@@ -22,6 +24,7 @@ type stopRequest struct {
 	deadline time.Time
 }
 type runner struct {
+	access   *toolrouter.SessionAccess
 	async    *turn.AsyncQueue
 	opts     Options
 	deps     Dependencies
@@ -34,14 +37,26 @@ type runner struct {
 }
 
 func New(opts Options, deps Dependencies) (SessionRunner, error) {
-	if opts.SessionID == "" || opts.TurnBudget.MaxTokens < 0 || opts.TurnBudget.MaxSteps < 0 || opts.InternalCapacity < 0 || opts.CommitTimeout < 0 || opts.ShutdownTimeout < 0 {
-		return nil, errors.New("invalid session options")
+	return newRunner(opts, deps, nil)
+}
+
+func newRunner(opts Options, deps Dependencies, access *toolrouter.SessionAccess) (SessionRunner, error) {
+	invalidOptions := errors.New("invalid session options")
+	if opts.SessionID == "" {
+		return nil, invalidOptions
+	}
+	if err := check.NonNegative(invalidOptions, opts.TurnBudget.MaxTokens, opts.TurnBudget.MaxSteps, int64(opts.InternalCapacity), int64(opts.CommitTimeout), int64(opts.ShutdownTimeout)); err != nil {
+		return nil, err
 	}
 	if deps.Inbox == nil || deps.Turns == nil || deps.Store == nil || deps.Checkpoints == nil {
 		return nil, errors.New("missing session dependency")
 	}
 	if deps.History == nil {
 		deps.History = ephemeral.NewSessionHistory()
+	}
+	if access == nil {
+		revocations, _ := deps.Store.(storage.EnvironmentRevocationStore)
+		access = toolrouter.NewSessionAccess(opts.SessionID, revocations)
 	}
 	if opts.InternalCapacity == 0 {
 		opts.InternalCapacity = DefaultInternalCapacity
@@ -52,7 +67,7 @@ func New(opts Options, deps Dependencies) (SessionRunner, error) {
 	if opts.ShutdownTimeout == 0 {
 		opts.ShutdownTimeout = 2 * opts.CommitTimeout
 	}
-	return &runner{opts: opts, deps: deps, done: make(chan struct{}), stop: make(chan stopRequest, 1), internal: make(chan InternalEvent, opts.InternalCapacity), commits: make(chan CommitResult, 1)}, nil
+	return &runner{access: access, opts: opts, deps: deps, done: make(chan struct{}), stop: make(chan stopRequest, 1), internal: make(chan InternalEvent, opts.InternalCapacity), commits: make(chan CommitResult, 1)}, nil
 }
 func (r *runner) Done() <-chan struct{} { return r.done }
 func (r *runner) Shutdown(ctx context.Context, cause error) error {
@@ -98,6 +113,7 @@ type actor struct {
 	bootCancel              context.CancelFunc
 	booting                 bool
 	active                  *execution
+	turnAccess              *toolrouter.TurnAccess
 	paused                  *turn.Result
 	waiting                 *kernel.Message
 	lifetime                context.Context
@@ -127,6 +143,7 @@ func (r *runner) RunMainLoop(ctx *kernel.RunContext) (err error) {
 		return kernel.ErrInvalidScope
 	}
 	a := &actor{r: r, ctx: ctx, boot: make(chan bootResult, 1), booting: true}
+	defer func() { r.access.EndTurn(a.turnAccess) }()
 	if err := turn.BindToolRecorder(ctx, r.deps.Store, r.opts.CommitTimeout); err != nil {
 		return err
 	}
@@ -313,6 +330,10 @@ func (a *actor) bootstrap() {
 	go func() {
 		defer a.jobs.Done()
 		b := bootResult{}
+		if b.err = a.r.access.Load(ctx); b.err != nil {
+			a.boot <- b
+			return
+		}
 		b.events, b.err = a.r.deps.Store.Read(ctx, a.r.opts.SessionID, 0)
 		if b.err == nil {
 			view, err := a.r.deps.Store.OpenState(ctx, a.ctx.Metadata())
@@ -328,6 +349,7 @@ func (a *actor) bootstrap() {
 }
 func (a *actor) startTurn(message kernel.Message) {
 	a.generation++
+	a.turnAccess = a.r.access.BeginTurn(a.generation)
 	a.lifetime, a.endLifetime = context.WithCancel(a.ctx.StdCtx())
 	a.launch(message, nil, nil)
 }
@@ -355,6 +377,7 @@ func (a *actor) launch(message kernel.Message, paused *turn.Result, decision *ke
 		a.publishFrame(frame)
 	}
 	history := a.r.deps.History.Snapshot()
+	access := a.turnAccess
 	a.jobs.Add(1)
 	go func() {
 		defer a.jobs.Done()
@@ -367,7 +390,11 @@ func (a *actor) launch(message kernel.Message, paused *turn.Result, decision *ke
 			scope.Dispose(nil)
 			a.deliver(job, result)
 		}()
-		state, err := a.r.deps.Store.OpenState(scope.StdCtx(), scope.Metadata())
+		var state storage.StateView
+		err := access.Bind(scope)
+		if err == nil {
+			state, err = a.r.deps.Store.OpenState(scope.StdCtx(), scope.Metadata())
+		}
 		if err != nil {
 			if paused != nil {
 				result = *paused
@@ -512,6 +539,8 @@ func (a *actor) accept(event InternalEvent) {
 		a.endLifetime = nil
 		a.lifetime = nil
 	}
+	a.r.access.EndTurn(a.turnAccess)
+	a.turnAccess = nil
 	if err := a.r.deps.History.Append(events...); err != nil {
 		a.err = err
 		a.beginShutdown(stopRequest{cause: err, deadline: time.Now().Add(a.r.opts.ShutdownTimeout)})

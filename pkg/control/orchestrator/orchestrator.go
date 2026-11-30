@@ -116,7 +116,7 @@ func (o *orchestrator) invocation(ctx *kernel.RunContext) (inv invocation, err e
 	return inv, nil
 }
 
-func (o *orchestrator) permissions(inv invocation, req DelegateRequest) (toolrouter.ToolRouter, []string, error) {
+func (o *orchestrator) permissions(inv invocation, req DelegateRequest, resuming bool) (toolrouter.ToolRouter, []string, error) {
 	if strings.TrimSpace(req.Task) == "" || req.MaxSteps < 0 || req.MaxTokens < 0 {
 		return nil, nil, storage.ErrInvalid
 	}
@@ -135,7 +135,9 @@ func (o *orchestrator) permissions(inv invocation, req DelegateRequest) (toolrou
 			return nil, nil, storage.ErrInvalid
 		}
 		seen[name] = true
-		if _, err := inv.router.Lookup(name); err != nil {
+		// The saved grant is still an upper bound on resume. A revoked tool is
+		// rejected in its own slot, so unrelated approvals can continue.
+		if _, err := inv.router.Lookup(name); err != nil && !(resuming && errors.Is(err, toolrouter.ErrEnvironmentRevoked)) {
 			return nil, nil, err
 		}
 		if knownWrites[name] {
@@ -169,7 +171,7 @@ func (o *orchestrator) Delegate(ctx *kernel.RunContext, req DelegateRequest) (De
 	if err != nil {
 		return DelegateResult{}, err
 	}
-	router, grants, err := o.permissions(inv, req)
+	router, grants, err := o.permissions(inv, req, false)
 	if err != nil {
 		return DelegateResult{}, err
 	}
@@ -207,7 +209,7 @@ func (o *orchestrator) Resume(ctx *kernel.RunContext, req ResumeRequest) (Delega
 	delete(o.pending, req.Suspension.Checkpoint)
 	entry.stop()
 	o.mu.Unlock()
-	router, grants, err := o.permissions(inv, req.Task)
+	router, grants, err := o.permissions(inv, req.Task, true)
 	if err != nil {
 		entry.cancel()
 		return DelegateResult{}, err

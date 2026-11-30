@@ -34,14 +34,22 @@ func New() Registry {
 	return &router{table: &routes{tools: map[string]route{}, envs: map[string]bool{}}}
 }
 func (r *router) Fork() Registry {
+	return r.fork(false)
+}
+func (r *router) ForkCore() Registry { return r.fork(true) }
+func (r *router) fork(coreOnly bool) Registry {
 	r.table.mu.RLock()
 	defer r.table.mu.RUnlock()
 	table := &routes{tools: map[string]route{}, envs: map[string]bool{}}
 	for name, entry := range r.table.tools {
-		table.tools[name] = entry
+		if !coreOnly || entry.core {
+			table.tools[name] = entry
+		}
 	}
 	for name := range r.table.envs {
-		table.envs[name] = true
+		if !coreOnly || name == Namespace {
+			table.envs[name] = true
+		}
 	}
 	return &router{table: table}
 }

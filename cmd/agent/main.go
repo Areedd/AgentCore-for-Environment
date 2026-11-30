@@ -16,11 +16,14 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/internal/host"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway/acp"
+	ingress "github.com/Areedd/AgentCore-for-Environment/pkg/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/preset"
 )
 
 type inputOptions struct {
 	SessionID   string
+	Preset      string
 	Interactive bool
 	ACP         bool
 }
@@ -30,7 +33,9 @@ func parseOptions(args []string, stderr io.Writer) (host.Options, inputOptions, 
 	flags := flag.NewFlagSet("agentcore", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var input inputOptions
-	var envPath, toolNames string
+	var envPath, toolNames, assemblyPath string
+	flags.StringVar(&assemblyPath, "assembly", "", "YAML host and preset configuration")
+	flags.StringVar(&input.Preset, "preset", "", "preset for the terminal session")
 	flags.StringVar(&input.SessionID, "session", "default", "local session ID; reuse it to load durable history")
 	flags.BoolVar(&input.Interactive, "interactive", false, "force line/command mode when stdin is a pipe")
 	flags.BoolVar(&input.ACP, "acp", false, "serve Agent Client Protocol v1 over stdin/stdout (no listening port)")
@@ -61,8 +66,8 @@ func parseOptions(args []string, stderr io.Writer) (host.Options, inputOptions, 
 	}
 	explicit := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	if input.ACP && (explicit["session"] || input.Interactive) {
-		return opts, inputOptions{}, errors.New("--acp cannot be combined with --session or --interactive")
+	if input.ACP && (explicit["session"] || input.Interactive || input.Preset != "") {
+		return opts, inputOptions{}, errors.New("--acp cannot be combined with --session, --interactive or --preset")
 	}
 	values, err := envfile.Load(envPath)
 	if err != nil {
@@ -111,23 +116,36 @@ func parseOptions(args []string, stderr io.Writer) (host.Options, inputOptions, 
 	if err := gateway.ValidateSessionID(input.SessionID); err != nil {
 		return opts, inputOptions{}, err
 	}
+	if assemblyPath != "" {
+		file, err := os.Open(assemblyPath)
+		if err != nil {
+			return opts, inputOptions{}, err
+		}
+		cfg, err := preset.ReadConfig(file)
+		_ = file.Close()
+		if err != nil {
+			return opts, inputOptions{}, err
+		}
+		opts.Assembly = &cfg
+	}
 	return opts, input, nil
 }
 
 func interact(ctx context.Context, opts host.Options, sessionID string, stdin io.ReadCloser, stdout, stderr io.Writer, interactive bool) error {
+	return serve(ctx, opts, ingress.CLI{Options: gateway.CLIOptions{SessionID: sessionID, Input: stdin, Output: stdout, Status: stderr, Interactive: interactive}})
+}
+
+func serve(ctx context.Context, opts host.Options, gateways ...ingress.Gateway) error {
 	app, err := host.Open(context.Background(), opts, host.Dependencies{})
 	if err != nil {
 		return err
 	}
-	cliErr := gateway.RunCLI(ctx, gateway.CLIOptions{SessionID: sessionID, Input: stdin, Output: stdout, Status: stderr, Interactive: interactive, Submitter: app.Manager, Stream: app.Stream, History: app.Store})
+	runErr := app.RunGateways(ctx, gateways...)
 	stopCtx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
 	defer cancel()
-	appErr := app.Shutdown(stopCtx, kernel.ErrShutdown)
-	if errors.Is(cliErr, context.Canceled) {
-		cliErr = nil
-	}
-	return errors.Join(cliErr, appErr)
+	return errors.Join(runErr, app.Shutdown(stopCtx, kernel.ErrShutdown))
 }
+
 func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 	opts, input, err := parseOptions(args, stderr)
 	if err != nil {
@@ -135,58 +153,94 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	info, err := stdin.Stat()
-	if err != nil {
-		return err
+	var config preset.HostConfig
+	if opts.Assembly != nil {
+		config = opts.Assembly.Host
 	}
-	reader, err := newCLIInput(stdin)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
+	names := config.Gateways
 	if input.ACP {
-		var output io.WriteCloser
-		if file, ok := stdout.(*os.File); ok {
-			fd, err := syscall.Dup(int(file.Fd()))
-			if err != nil {
-				return err
-			}
-			if err = syscall.SetNonblock(fd, true); err != nil {
-				_ = syscall.Close(fd)
-				return err
-			}
-			output = os.NewFile(uintptr(fd), "acp-stdout")
-		} else {
-			output, _ = stdout.(io.WriteCloser)
+		if len(names) > 0 {
+			return errors.New("--acp cannot be combined with host.gateways")
 		}
-		if output == nil {
-			return errors.New("ACP stdout must support cancellable Close")
+		names = []string{"acp"}
+	}
+	if names == nil {
+		names = []string{"cli"}
+	}
+	if len(names) == 0 {
+		return errors.New("no gateways selected")
+	}
+	var selectedStdio string
+	for _, name := range names {
+		switch name {
+		case "cli", "tui", "acp":
+			if selectedStdio != "" {
+				return errors.New("select at most one stdio gateway")
+			}
+			selectedStdio = name
+		}
+	}
+	var reader io.ReadCloser
+	var interactive bool
+	if selectedStdio != "" {
+		info, err := stdin.Stat()
+		if err != nil {
+			return err
+		}
+		reader, err = newCLIInput(stdin)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		interactive = input.Interactive || info.Mode()&os.ModeCharDevice != 0
+	}
+	var output io.WriteCloser
+	if selectedStdio == "acp" {
+		output, err = acpOutput(stdout)
+		if err != nil {
+			return err
 		}
 		defer output.Close()
-		return interactACP(ctx, opts, reader, output)
 	}
-	return interact(ctx, opts, input.SessionID, reader, stdout, stderr, input.Interactive || info.Mode()&os.ModeCharDevice != 0)
-}
-
-func interactACP(ctx context.Context, opts host.Options, input io.ReadCloser, output io.WriteCloser) error {
-	app, err := host.Open(context.Background(), opts, host.Dependencies{})
+	registry := ingress.NewRegistry()
+	register := func(name string, f ingress.Factory) error { return registry.Register(name, f) }
+	for _, g := range []ingress.Gateway{
+		ingress.CLI{Options: gateway.CLIOptions{SessionID: input.SessionID, Input: reader, Output: stdout, Status: stderr, Interactive: interactive}, Preset: input.Preset},
+		ingress.CLI{Options: gateway.CLIOptions{SessionID: input.SessionID, Input: reader, Output: stdout, Status: stderr, Interactive: true}, TUI: true, Preset: input.Preset},
+		ingress.ACP{Options: acp.Options{Input: reader, Output: output, MaxSessions: opts.MaxSessions, MCPHTTP: true}},
+		ingress.HTTP{Address: config.HTTP.Address, Token: os.Getenv(config.HTTP.TokenEnv)},
+		ingress.HTTP{Address: config.Webhook.Address, Token: os.Getenv(config.Webhook.TokenEnv), Webhook: true},
+	} {
+		if err := register(g.Name(), func() (ingress.Gateway, error) { return g, nil }); err != nil {
+			return err
+		}
+	}
+	if err := register("cron", func() (ingress.Gateway, error) { return ingress.NewCron(config.Cron) }); err != nil {
+		return err
+	}
+	gateways, err := registry.Resolve(names)
 	if err != nil {
 		return err
 	}
-	stream, ok := app.Stream.(gateway.ReliableStream)
-	var protocolErr error
-	if !ok {
-		protocolErr = errors.New("ACP requires reliable stream subscriptions")
-	} else {
-		protocolErr = acp.Run(ctx, acp.Options{Input: input, Output: output, Submitter: app.Manager, Stream: stream, Prepare: app.PrepareACPSession, MaxSessions: opts.MaxSessions, MCPHTTP: true})
+	return serve(ctx, opts, gateways...)
+}
+
+func acpOutput(stdout io.Writer) (io.WriteCloser, error) {
+	if file, ok := stdout.(*os.File); ok {
+		fd, err := syscall.Dup(int(file.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		if err = syscall.SetNonblock(fd, true); err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), "acp-stdout"), nil
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
-	defer cancel()
-	appErr := app.Shutdown(stopCtx, kernel.ErrShutdown)
-	if errors.Is(protocolErr, context.Canceled) {
-		protocolErr = nil
+	if output, ok := stdout.(io.WriteCloser); ok {
+		return output, nil
 	}
-	return errors.Join(protocolErr, appErr)
+	return nil, errors.New("ACP stdout must support cancellable Close")
 }
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {

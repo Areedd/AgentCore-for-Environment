@@ -83,6 +83,12 @@ Env 0（`CoreEnvClient`，固定命名空间 `core`）在进程内提供作用�
 
 ---
 
+### Env 0 配置与运行期撤销
+
+Preset 通过 `env0_tools` 选择可选 `core.*` 工具，通过 `env0_write_tools` 约束写授权。必需控制工具由宿主提供。`core.async` 和 `core.program` 分别由运行时及 PTC 行动空间按当前授权提供。
+
+Go 调用方可撤销指定环境在一个 Turn 或整个 Session 中的权限。之后的模型清单隐藏该环境，尚未获准派发的同步、后台和审批续跑调用会被拒绝。会话级撤销随 SQLite 持久化，已在途调用可收尾。 [Go SDK 集成指南](go-sdk-integration.md)
+
 ## 3. 异步外部工具：`core.async`
 
 当主会话（非子 Agent）存在至少一个可用的外部工具（非 `core.*` 前缀）时，`TurnRunner` 会自动在工具清单中暴露 **`core.async`**。

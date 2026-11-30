@@ -21,8 +21,8 @@
 ## 2. 技术栈与目录规划
 
 ### 2.1 技术栈约束（内核去框架化）
-- **语言**：Go 1.23+（严禁引入重型 Agent 框架）
-- **网关与协议**：CLI、Go 进程内端口、ACP v1 stdio JSON-RPC；官方 MCP Go SDK v1.8.0。`net/http` 仅用于模型及 MCP 的出站连接，不提供用户网络服务端。
+- **语言**：Go 版本由 [go.mod](go.mod) 定义
+- **网关与协议**：Go 进程内端口、CLI、终端行交互、ACP v1 stdio、HTTP/SSE、Webhook 和 Cron。MCP 通过 SDK 接入 stdio 与 Streamable HTTP。
 - **存储**：默认内置内存实现（供单测）+ `modernc.org/sqlite`（纯 Go 单机持久化实现，便于零外部依赖跑通）
 - **校验与并发**：`santhosh-tekuri/jsonschema/v6`、`golang.org/x/sync/semaphore`
 - **可观测性**：`log/slog` + OpenTelemetry (`go.opentelemetry.io/otel/trace`)
@@ -33,8 +33,13 @@ AgentCore-for-Environment/
 ├── SPEC.md
 ├── go.mod
 ├── cmd/
-│   └── agent/               # CLI / --acp stdio 入口、配置与进程信号
+│   └── agent/               # 命令入口、配置与进程信号
 ├── pkg/
+│   ├── agentcore/           # 公开宿主与会话接口
+│   ├── gateway/             # 网关注册与可选入口
+│   ├── plugin/              # 强类型生命周期切面
+│   ├── preset/              # 配方解析与行动空间
+│   ├── env/                 # 环境契约与公开适配器
 │   ├── kernel/              # 贯穿纵轴：RunContext 树、CancelCause、BudgetLedger、Hook、OTel Trace
 │   ├── foundation/          # 第 1 层：基础层
 │   │   ├── gateway/         # CLI、Go 进程内事件流与双优先级有界通道
@@ -297,27 +302,36 @@ var (
 
 Env 0 仍执行工具权限与对象级校验。子 Agent 默认只读；允许某个读工具不等于允许任意结果编号或其他会话数据。不可变结果转存属于内核存储设施，可先于 Turn 完成写入，和模型可变状态的 staging/事务提交分开。
 
-### 4.7 CLI 宿主与 Go 进程内接口
+### 4.7 宿主、网关与 Go 进程内接口
 
-1. **装配**：`internal/host.Open` 创建 RootScope、SQLite、ResultStore、模型、工具流水线、TurnRunner、Orchestrator、CoreEnv、治理 Hook 和 Session Manager；`cmd/agent` 负责 CLI、ACP stdio、配置与进程信号。不提供 HTTP/SSE/WebSocket 用户服务端。内置 `demo` 环境提供 echo、可取消等待和无副作用的审批示例；`--demo` 使用离线模型。默认宿主不注入摘要模型，不隐式产生额外摘要调用。
+1. **装配**：`internal/host.Open` 创建根作用域、存储、结果存储、模型、工具流水线、TurnRunner、Orchestrator、Env 0、治理 Hook 和 Session Manager。`pkg/agentcore` 提供公开装配接口，`cmd/agent` 从配置选择注册网关并管理进程信号。HTTP/SSE 和 Webhook 监听按配置启用。内置 `demo` 环境提供 echo、可取消等待和无副作用的审批示例；`--demo` 使用离线模型。默认宿主不注入摘要模型，不隐式产生额外摘要调用。
 2. **会话唯一性**：`session.NewManager` 串行化首次登记，只有有效用户消息可创建会话，同 ID 只运行一个 Actor。控制请求不能创建会话。默认最多接纳 128 个 ID，关闭 ID 在同进程中保持关闭，避免重开重置预算。主 Agent ID 固定为 `main`；重启加载 EventLog 并延续轮次，旧 Checkpoint 不授予续跑权限。会话预算按本次运行累计，不从持久化 Usage 重建。数据目录由一个宿主独占，不提供跨进程所有权协调。
 3. **输入**：CLI 先订阅会话事件，再开始读入。终端每行是一条消息，运行期间普通消息明确拒绝并提示忙碌，控制命令保持可用；用户可 `/interrupt`，等待中断完成后再输入。`/approve N`、`/reject N` 精确映射显示的来源与调用，编号单调分配且失效后不复用；`/retry` 仅重试失败保存。`//` 发送一个字面量前导 `/`。非终端 stdin 默认整体作为一条消息，保留换行与斜杠，EOF 后等待 `completed` 再退出；待审批或保存失败返回错误，不自动批准或重试。`--interactive` 可强制管道按行/命令解析。每条交互消息或完整管道输入默认限 1 MiB。Session ID 为首位字母或数字的 1–64 位 ASCII 字母、数字、下划线或连字符，默认 `default`，通过 `--session` 选择。
 4. **进程内接口与输出**：`Manager.Submit` 成功只表示有界队列接纳；拒绝伪造系统/工具消息，Core 重新分配消息 ID。队列满或会话不可用返回 Go 错误。`Stream.Subscribe` 返回实时事件通道，无回放；`completed` 在保存成功后发送。CLI 将保存后的最终回答写 stdout，将 `notify` 进度、审批和错误写 stderr。显式失败发布 `interrupted`，其 `Reason` 为 `agent_failed`，`Content` 包含原因。`/history` 通过 `EventReader.Read` 显示最近 50 个已落盘事件中的消息，正文预览限 2048 字符；存储接口仍按 `afterSeq` 返回完整尾部。未落盘历史继续留在内存，原始历史不因终端预览裁剪而改变。
 5. **退出顺序**：`/quit`、交互 EOF、SIGINT/SIGTERM 停止输入，关闭可取消输入流并 join 读取协程，再取消根作用域，请求会话收尾、移交历史、保存并回收 Scope，最后 `rootCtx.Dispose(ErrShutdown)` 释放共享资源。Unix 命令入口将 stdin 复制为运行时可轮询的文件描述符，使 Close 能解除阻塞；嵌入方传入的 `io.ReadCloser` 也必须遵守这一契约，Writer 必须可返回或可由宿主解除阻塞。Manager 的 Root Effect 在数据库关闭 Effect 之后注册，保证直接 Dispose 也先 join 再关库。`Shutdown` 可因调用者期限提前返回，`Done` 才是实际退出屏障；默认关闭期限 15 秒、提交超时 10 秒。仍在队列中、尚未被 Actor 接收的消息不承诺停机保存。
-6. **配置与测试边界**：`.env` 只解析字面量，不执行 Shell/变量替换，不打印凭证；密钥不接受命令行参数。模型选项支持可选 `thinking` 扩展，空值完全省略。真实模型测试须显式开启，固定 DMXAPI `mimo-v2.6-flash`，业务工具仅开放 echo，第二步通过 finish 回答，关闭思考、最多两步、每次输出 128 Token，并用测试传输层限制两次模型网络请求；不改变 Core 超限熔断契约。默认回归使用离线模型，模型适配器测试可使用回环 HTTP 假服务，不提供用户网络入口。
+6. **配置与测试边界**：`.env` 只解析字面量，不执行 Shell/变量替换，不打印凭证；密钥不接受命令行参数。模型选项支持可选 `thinking` 扩展，空值完全省略。真实模型测试须显式开启，固定 DMXAPI `mimo-v2.6-flash`，业务工具仅开放 echo，第二步通过 finish 回答，关闭思考、最多两步、每次输出 128 Token，并用测试传输层限制两次模型网络请求；不改变 Core 超限熔断契约。默认回归使用离线模型及回环 HTTP 服务。
 
 ---
 
 ### 4.8 ACP gateway 与 MCP 宿主适配
 
 1. **协议与能力**：遵循 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 的 stdio JSON-RPC 交互，UTF-8 每行一个 JSON 对象，stdout 专用于协议。支持 `initialize`、`session/new`、`session/prompt`、`session/update`、`session/request_permission`、`session/cancel`；`$/cancel_request` 可取消准备中的新会话或当前 prompt。提示内容支持文本及资源链接，链接作为引用交给模型，不自动抓取。能力明确声明不支持图片、音频、嵌入资源和 `session/load`；不实现客户端文件/终端代理、会话模式与 OAuth。未知方法或不支持内容返回协议错误。
-2. **会话隔离**：新会话分配唯一 ID，要求存在的绝对 cwd，每会话最多 16 个 MCP 服务。准备/连接 I/O 在受管任务中进行，最多 8 个并发准备、默认总共 128 个会话；准备完成才返回 sessionId。`ManagerDependencies.Configure` 只绑定预装配的作用域服务，不做 I/O。`Registry.Fork` 复制工具表，MCP 工具、cwd 上下文和审批查找均来自当前会话，继承到其授权子任务，不改全局 cwd。所有会话仍共用模型并发上限和持久化组件。
+2. **会话隔离**：新会话分配唯一 ID，要求存在的绝对 cwd，每会话最多 16 个 MCP 服务。准备/连接 I/O 在受管任务中进行，最多 8 个并发准备、默认总共 128 个会话；准备完成才返回 sessionId。准备好的客户端连接在会话装配时转移到 SessionScope，配置的独立环境可在装配时建立连接。`Registry.Fork` 复制工具表，MCP 工具、cwd 上下文和审批查找均来自当前会话，继承到其授权子任务，不改全局 cwd。所有会话仍共用模型并发上限和持久化组件。
 3. **完成与取消**：同会话最多一个未完成 prompt，忙碌时新 prompt 明确失败；不同会话可并发。增量与工具更新先发送，成功保存后才返回 prompt 结果。工具 ID 包含 Agent、Turn、Step、原始 CallID。Actor 在启动 worker 前发布 `turn_started`，gateway 可补发此前到达的取消；中断记录保存后返回 `cancelled`。超步数、输出 Token 限制、模型拒绝、模型失败分别映射到对应停止原因或 JSON-RPC 错误。已接纳的完成结果不会因稍后取消而撤销保存。
 4. **审批与保存失败**：只提供本次允许/拒绝，精确保留来源 Checkpoint 与 CallID。一次只询问一个调用，部分续跑生成新 ExecutionID 后才处理下一请求，旧代次/迟到答复不生效；不认识的决定按取消处理。保存失败暂停新 prompt，扩展 `_agentcore/retry_commit` 仅提交 `EventRetryCommit`，不重跑模型/工具；不冒充 ACP 标准方法。
 5. **MCP 接入职责**：`internal/host/mcpclient` 使用官方 Go SDK，连接 stdio 和 Streamable HTTP；另提供 `ConnectTransport` 供 Go 宿主注入已有连接。MCP 协商从 2025-11-25 开始，工具清单在会话建立时冻结，最多 16 页/256 个工具。SDK 负责 JSON-RPC、取消及连接关闭；不启用 sampling、elicitation、自动多轮工具重试或 OAuth。旧式 HTTP+SSE 配置不支持并明确拒绝。
-6. **执行环境边界**：stdio 按客户端提供的可执行文件、argv、env 启动直接子进程，设置该会话 cwd；不经过 Shell，不创建工作区/容器/沙箱，不安装软件，不代管服务的子进程树。仅继承基础运行环境变量，不自动继承宿主模型密钥；额外凭证由客户端显式传入。远程 HTTP 使用给定 URL/headers，禁止重定向及覆盖协议专用头。连接失败使新会话创建失败，已建立连接在 Manager join 后关闭。
+6. **执行环境边界**：stdio 按客户端提供的可执行文件、argv、env 启动直接子进程，设置该会话 cwd；不经过 Shell，不创建工作区/容器/沙箱，不安装软件，不代管服务的子进程树。仅继承基础运行环境变量，不自动继承宿主模型密钥；额外凭证由客户端显式传入。远程 HTTP 使用给定 URL/headers，禁止重定向及覆盖协议专用头。连接失败使新会话创建失败，已转移的连接随会话关闭，尚未转移的连接随宿主关闭。
 7. **权限与结果**：MCP 服务名和工具名映射到 `mcp_<server>.<tool>`，非法或过长的名称使用稳定摘要别名。外部工具统一以高风险进入既有治理审批，不把服务端 `readOnlyHint` 当作授权。调用仍经过 toolin、PolicyGuard、toolout 和结果存档；返回的控制字段只作为普通数据。MCP 传输接收限 16 MiB，ACP 工具预览限 32 KiB；当前 SDK 会先解码完整有界响应，随后进入 Core 的转存流水线，不能宣称 MCP 响应是全程流式转存。
 8. **收尾和验证**：ACP stdin EOF 表示客户端断开，停止读写并 join；然后宿主取消执行、刷新历史、释放连接与存储。输入限 1 MiB/帧，读取/输出队列有界；嵌入方必须提供 Close 可解除阻塞的输入和输出。验收使用离线模型、stdio 测试服务和本地 HTTP 服务，真实编辑器互操作与付费模型联调另行验证。
+
+### 4.9 会话装配、切面与运行期授权
+
+1. **装配**。强类型工厂注册使用稳定名称。YAML 声明会话的切面顺序、行动空间、环境以及 Env 0 可选工具和写权限。会话创建时绑定配方名称、版本和配置指纹，恢复使用已绑定配方。
+2. **切面**。`PreStep` 处理上下文投影，Core 验证消息协议和最终窗口。`ToolGuard` 接收已校验调用的副本，拒绝优先于审批。`PostTool` 只改写可见文本，Core 保留工具身份和存储结果引用，并施加净化与限额。
+3. **审计**。插件的有效改写独立追加审计记录，包含作用域、插件、阶段和前后摘要。正式历史仍由 Actor 提交。审批快照保留续跑所需的实际观测和待执行槽位。
+4. **撤销**。Turn 级撤销覆盖该 Turn 和后代。Session 级撤销覆盖当前及后续轮次，由存储持久化。模型工具清单与实际派发共用授权视图。已获准派发的调用可收尾。
+5. **PTC**。`core.program` 将有序工具程序解码为普通授权调用，至多 16 条。参数可以引用前序成功观测。审批挂起保存已完成、等待审批和未启动的槽位，续跑从挂起位置继续。
+6. **输入**。Go、CLI、TUI、ACP、HTTP/SSE、Webhook 和 Cron 共用入队与投影接口。HTTP 提交接受已验证事件，SSE 消费实时投影。事件入队、工具执行和轮次提交有各自的完成边界。
 
 ## 5. 工程红线（违反即重写）
 

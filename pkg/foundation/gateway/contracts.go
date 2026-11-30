@@ -40,6 +40,7 @@ type ApprovalDecision = kernel.ApprovalDecision
 type Event struct {
 	Kind      EventKind         `json:"kind"`
 	SessionID string            `json:"session_id"`
+	Preset    string            `json:"preset,omitempty"`
 	Message   *kernel.Message   `json:"message,omitempty"`
 	Approval  *ApprovalDecision `json:"approval,omitempty"`
 }

@@ -119,6 +119,9 @@ func Run(ctx context.Context, opts Options) error {
 				if s.ctx.Err() != nil {
 					return context.Cause(s.ctx)
 				}
+				if state := s.sessions[e.frame.SessionID]; state != nil && state.closed {
+					continue
+				}
 				return gateway.ErrSlowConsumer
 			}
 			err = s.frame(e.frame)
@@ -326,6 +329,9 @@ func (s *server) admit(p prepared) error {
 			case <-s.ctx.Done():
 				return
 			case f, ok := <-sub.Frames():
+				if !ok {
+					f.SessionID = p.id
+				}
 				select {
 				case s.events <- event{frame: f, closed: !ok}:
 				case <-s.ctx.Done():

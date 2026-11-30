@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/model"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/preset"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolrouter"
 )
 
@@ -117,6 +119,16 @@ func (Model) StreamChat(ctx *kernel.RunContext, req model.ChatRequest, onDelta f
 	for _, tool := range req.Tools {
 		if tool.Name == name {
 			allowed = true
+			break
+		}
+		if tool.Name == preset.ProgramTool && strings.Contains(string(tool.InputSchema), strconv.Quote(name)) {
+			program, err := json.Marshal(map[string]any{"calls": []map[string]any{{"tool": name, "arguments": json.RawMessage(args)}}})
+			if err != nil {
+				return nil, err
+			}
+			name, args = preset.ProgramTool, string(program)
+			allowed = true
+			break
 		}
 	}
 	if allowed {

@@ -35,6 +35,7 @@ type ApprovalPayload struct {
 	ToolName  string          `json:"tool_name"`
 	Arguments json.RawMessage `json:"arguments"`
 	Reason    string          `json:"reason"`
+	GuardID   string          `json:"guard_id,omitempty"`
 }
 
 // ApprovalRequest 转交主 Agent 时保留来源 Agent 的身份。仅主 Agent 询问用户，转交本身不构成授权。

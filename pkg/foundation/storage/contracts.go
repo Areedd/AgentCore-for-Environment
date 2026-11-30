@@ -124,6 +124,8 @@ type PendingDelegation struct {
 }
 
 type Checkpoint struct {
+	Serial            bool                      `json:"serial,omitempty"`
+	Unstarted         []int                     `json:"unstarted,omitempty"`
 	MaxSteps          int64                     `json:"max_steps"`
 	ToolNames         []string                  `json:"tool_names"`
 	WritableCoreTools []string                  `json:"writable_core_tools"`

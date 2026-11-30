@@ -101,7 +101,7 @@ func applyHooks(s *RunContext, point HookPoint, payload any, approved []Approval
 			a := result.Approval
 			matched := false
 			for _, grant := range approved {
-				if ok && call.CallID == grant.CallID && call.Name == grant.ToolName && bytes.Equal(call.Arguments, grant.Arguments) && a.CallID == grant.CallID && a.ToolName == grant.ToolName && a.Reason == grant.Reason && bytes.Equal(a.Arguments, grant.Arguments) {
+				if ok && call.CallID == grant.CallID && call.Name == grant.ToolName && bytes.Equal(call.Arguments, grant.Arguments) && a.CallID == grant.CallID && a.ToolName == grant.ToolName && a.Reason == grant.Reason && a.GuardID == grant.GuardID && bytes.Equal(a.Arguments, grant.Arguments) {
 					matched = true
 					break
 				}

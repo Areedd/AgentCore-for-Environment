@@ -196,6 +196,31 @@ func (p *processor) sanitize(reader io.Reader, write func([]byte) error) error {
 	}
 }
 func wrap(s string) string { return "<tool_output>\n" + s + "\n</tool_output>" }
+
+const archiveService kernel.ServiceKey = "toolout.archive"
+
+// ConfigureArchive selects the spill policy while retaining bounded previews.
+func ConfigureArchive(scope *kernel.RunContext, enabled bool) error {
+	return scope.Provide(archiveService, enabled)
+}
+
+// LimitPluginOutput sanitizes a rewritten observation and applies the fixed
+// inline limit even when the original observation came from an archive.
+func LimitPluginOutput(output Processor, content string) (string, bool) {
+	p, ok := output.(*processor)
+	if !ok {
+		p = &processor{opts: Options{InlineMaxBytes: DefaultInlineMaxBytes}}
+	}
+	limit := p.opts.InlineMaxBytes
+	truncated := int64(len(content)) > limit
+	// Include enough lookahead to redact a pattern that crosses the size limit.
+	if truncated {
+		content = bounded(content, limit+min(int64(p.window), int64(len(content))-limit))
+	}
+	var safe strings.Builder
+	_ = p.sanitize(strings.NewReader(content), func(b []byte) error { safe.Write(b); return nil })
+	return wrap(bounded(safe.String(), limit)), truncated || int64(safe.Len()) > limit
+}
 func bounded(s string, n int64) string {
 	if int64(len(s)) <= n {
 		return s
@@ -246,6 +271,13 @@ func (p *processor) Read(scope *kernel.RunContext, req ReadRequest, raw io.ReadC
 			return o
 		}
 		// 短输入经净化后超过正文阈值，接下来用同一净化器处理并存档完整源内容。
+	}
+	if archive, present := scope.GetService(archiveService); present && archive == false {
+		var safe strings.Builder
+		_ = p.sanitize(bytes.NewReader(prefix), func(b []byte) error { safe.Write(b); return nil })
+		o.Truncated = true
+		o.Content = wrap(bounded(safe.String(), p.opts.InlineMaxBytes))
+		return o
 	}
 	m := scope.Metadata()
 	writer, err := p.opts.Results.Begin(scope.StdCtx(), storage.ResultMetadata{SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, MessageID: req.MessageID, CallID: req.Call.CallID, ToolName: req.Call.Name})

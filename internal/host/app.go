@@ -4,6 +4,7 @@ package host
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Areedd/AgentCore-for-Environment/internal/copyutil"
 
 	"github.com/Areedd/AgentCore-for-Environment/internal/demo"
 	"github.com/Areedd/AgentCore-for-Environment/internal/host/localshell"
@@ -21,6 +24,7 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/model"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/preset"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/contextproc"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/governance"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolin"
@@ -29,6 +33,7 @@ import (
 )
 
 type Options struct {
+	Assembly        *preset.Config
 	Config          storage.Config
 	DataDir         string
 	Demo            bool
@@ -50,22 +55,34 @@ func DefaultOptions() Options {
 	return Options{Config: cfg, DataDir: "data", Thinking: "disabled", MaxOutputTokens: 512, ModelTimeout: 30 * time.Second, CommitTimeout: 10 * time.Second, ShutdownTimeout: 15 * time.Second, MaxSessions: 128}
 }
 
-type Dependencies struct{ Model model.ModelProvider }
+type Dependencies struct {
+	Model            model.ModelProvider
+	Registry         *preset.Registry
+	Storage          func(context.Context, string) (storage.HostStore, error)
+	StorageProviders map[string]func(context.Context, string) (storage.HostStore, error)
+	// Environments are registered at startup. Their clients are owned by the caller.
+	Environments []toolrouter.EnvironmentClient
+	// ConfigureSession binds in-process services or hooks before the first turn.
+	ConfigureSession func(*kernel.RunContext) error
+}
 type App struct {
-	Root           *kernel.RunContext
-	Manager        session.Manager
-	Store          *storage.SQLiteStore
-	Stream         gateway.Stream
-	options        Options
-	once           sync.Once
-	storeErr       error
-	shutdownErr    error
-	closed         chan struct{}
-	router         toolrouter.Registry
-	contextOptions contextproc.Options
-	bindingsMu     sync.Mutex
-	bindings       map[string]sessionBinding
-	connections    []interface{ Close() error }
+	Root            *kernel.RunContext
+	Manager         session.Manager
+	Store           storage.HostStore
+	Stream          gateway.Stream
+	options         Options
+	once            sync.Once
+	storeErr        error
+	shutdownErr     error
+	closed          chan struct{}
+	router          toolrouter.Registry
+	catalog         *preset.Catalog
+	contextOptions  contextproc.Options
+	bindingsMu      sync.Mutex
+	bindings        map[string]sessionBinding
+	gatewaysMu      sync.Mutex
+	gatewaysWG      sync.WaitGroup
+	gatewaysClosing bool
 }
 
 func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err error) {
@@ -79,6 +96,22 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 		return nil, err
 	}
 	cfg := configStore.Current()
+	assembly := preset.DefaultConfig()
+	if opts.Assembly != nil {
+		assembly = copyutil.Clone(*opts.Assembly)
+	}
+	registry := deps.Registry
+	if registry == nil {
+		registry = NewRegistry()
+	}
+	registry, err = configureEnvironments(registry, assembly.Environments)
+	if err != nil {
+		return nil, err
+	}
+	catalog, err := preset.Compile(registry, assembly)
+	if err != nil {
+		return nil, err
+	}
 	if deps.Model == nil && !opts.Demo && cfg.Model.APIKey == "" {
 		return nil, errors.New("model API key is required")
 	}
@@ -86,7 +119,7 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	if err != nil {
 		return nil, err
 	}
-	a := &App{Root: root, options: opts, closed: make(chan struct{}), bindings: map[string]sessionBinding{}}
+	a := &App{Root: root, options: opts, catalog: catalog, closed: make(chan struct{}), bindings: map[string]sessionBinding{}}
 	defer func() {
 		if err != nil {
 			root.Dispose(err)
@@ -95,11 +128,27 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	if err = os.MkdirAll(opts.DataDir, 0700); err != nil {
 		return nil, err
 	}
-	a.Store, err = storage.NewSQLiteStore(ctx, filepath.Join(opts.DataDir, "sessions.db"), storage.StoreOptions{})
+	switch {
+	case deps.Storage != nil:
+		a.Store, err = deps.Storage(ctx, opts.DataDir)
+	case deps.StorageProviders[assembly.Host.Storage] != nil:
+		a.Store, err = deps.StorageProviders[assembly.Host.Storage](ctx, opts.DataDir)
+	case assembly.Host.Storage == "memory":
+		a.Store, err = storage.NewMemoryStore(storage.StoreOptions{})
+	case assembly.Host.Storage == "sqlite" || assembly.Host.Storage == "":
+		a.Store, err = storage.NewSQLiteStore(ctx, filepath.Join(opts.DataDir, "sessions.db"), storage.StoreOptions{})
+	default:
+		return nil, errors.New("unknown host storage")
+	}
 	if err != nil {
 		return nil, err
 	}
-	root.Effect(func() { a.storeErr = a.Store.Close() })
+	if a.Store == nil {
+		return nil, errors.New("storage factory returned nil")
+	}
+	if closer, ok := a.Store.(io.Closer); ok {
+		root.Effect(func() { a.storeErr = closer.Close() })
+	}
 	results, err := storage.NewFileResults(filepath.Join(opts.DataDir, "results"), storage.ResultOptions{MaxObjectBytes: cfg.MaxArchivedResultBytes, QuotaBytes: cfg.ResultArchiveQuotaBytes, MaxReadBytes: cfg.MaxResultReadBytes})
 	if err != nil {
 		return nil, err
@@ -108,6 +157,9 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	if err != nil {
 		return nil, err
 	}
+	if stream, ok := a.Stream.(interface{ Close() }); ok {
+		root.Effect(stream.Close)
+	}
 	router := toolrouter.New()
 	a.router = router
 	if err = router.RegisterEnvironment(ctx, localshell.Environment{}); err != nil {
@@ -115,6 +167,7 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	}
 	// 先于 Manager 登记清理函数，使连接在所有会话和工具任务退出后才关闭。
 	root.Effect(a.closeConnections)
+	root.Effect(a.joinGateways)
 	env, err := demo.NewEnvironment()
 	if err != nil {
 		return nil, err
@@ -122,6 +175,11 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	root.Effect(func() { _ = env.Close() })
 	if err = router.RegisterEnvironment(ctx, env); err != nil {
 		return nil, err
+	}
+	for _, environment := range deps.Environments {
+		if err = router.RegisterEnvironment(ctx, environment); err != nil {
+			return nil, err
+		}
 	}
 	provider := deps.Model
 	if provider == nil {
@@ -161,12 +219,18 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	if err = router.RegisterCore(ctx, core); err != nil {
 		return nil, err
 	}
+	if err = validateCorePolicies(assembly, router); err != nil {
+		return nil, err
+	}
 	var effective toolrouter.ToolRouter = router
 	if opts.AllowedTools != nil {
 		// MCP 工具名称由 session/new 发现服务后解析。根作用域及默认 CLI 会话不会提前获得这些工具。
 		baseAllowed := []string{}
 		for _, name := range opts.AllowedTools {
 			if !strings.HasPrefix(name, "mcp_") {
+				if _, err := router.Lookup(name); opts.Assembly != nil && errors.Is(err, toolrouter.ErrUnknownTool) {
+					continue
+				}
 				baseAllowed = append(baseAllowed, name)
 			}
 		}
@@ -192,7 +256,10 @@ func Open(ctx context.Context, opts Options, deps Dependencies) (app *App, err e
 	if err = root.RegisterHook(kernel.HookBeforeToolCall, guard.BeforeToolCall); err != nil {
 		return nil, err
 	}
-	a.Manager, err = session.NewManager(root, session.ManagerOptions{SessionBudget: cfg.SessionBudget, TurnBudget: cfg.TurnBudget, MaxSessions: opts.MaxSessions, CommitTimeout: opts.CommitTimeout, ShutdownTimeout: opts.ShutdownTimeout}, session.ManagerDependencies{Turns: turns, Store: a.Store, Checkpoints: a.Store, Stream: a.Stream, Configure: a.configureSession})
+	configurePreset := func(scope *kernel.RunContext, selected string) (string, error) {
+		return a.mountPreset(scope, selected, deps.ConfigureSession)
+	}
+	a.Manager, err = session.NewManager(root, session.ManagerOptions{SessionBudget: cfg.SessionBudget, TurnBudget: cfg.TurnBudget, MaxSessions: opts.MaxSessions, CommitTimeout: opts.CommitTimeout, ShutdownTimeout: opts.ShutdownTimeout}, session.ManagerDependencies{Turns: turns, Store: a.Store, Checkpoints: a.Store, Stream: a.Stream, Configure: a.configureSession, ConfigurePreset: configurePreset})
 	if err != nil {
 		return nil, err
 	}

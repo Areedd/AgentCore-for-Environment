@@ -12,6 +12,7 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/plugin"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolout"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolrouter"
 )
@@ -111,7 +112,8 @@ func (q *AsyncQueue) Stop() {
 }
 func (q *AsyncQueue) Wait() { q.workers.Wait() }
 
-func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRouter, output toolout.Processor, req kernel.ToolCallRequest, timeout time.Duration, stream gateway.Stream) (string, error) {
+func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRouter, output toolout.Processor, call plugin.ToolCall, step int, timeout time.Duration, stream gateway.Stream) (string, error) {
+	req := call.Request
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := context.Cause(caller.StdCtx()); err != nil {
@@ -126,7 +128,19 @@ func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRout
 	m := caller.Metadata()
 	taskID := newID()
 	scope := q.session.ForkWithTimeout(kernel.ScopeOptions{Metadata: kernel.ScopeMetadata{Kind: kernel.ScopeToolCall, AgentID: m.AgentID, TurnID: m.TurnID, CallID: req.CallID}}, timeout)
+	if err := toolrouter.BindEnvironmentAccess(caller, scope); err != nil {
+		scope.Dispose(err)
+		return "", err
+	}
+	if err := plugin.Bind(scope, plugin.From(caller)); err != nil {
+		scope.Dispose(err)
+		return "", err
+	}
 	if err := scope.Provide(kernel.ServiceToolRouter, router); err != nil {
+		scope.Dispose(err)
+		return "", err
+	}
+	if err := scope.Provide(postToolRequest, req); err != nil {
 		scope.Dispose(err)
 		return "", err
 	}
@@ -138,6 +152,10 @@ func (q *AsyncQueue) start(caller *kernel.RunContext, router toolrouter.ToolRout
 		defer scope.Dispose(nil)
 		id := newID()
 		o := asyncObservation(scope, router, output, req, id, after)
+		o, postErr := applyPostPlugins(scope, call, step, output, o)
+		if postErr != nil {
+			o = output.NormalizeError(req.CallID, postErr)
+		}
 		status := "completed"
 		if o.IsError {
 			status = "failed"

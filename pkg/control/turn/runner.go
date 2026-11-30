@@ -13,12 +13,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Areedd/AgentCore-for-Environment/internal/check"
 	"github.com/Areedd/AgentCore-for-Environment/internal/copyutil"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/ephemeral"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/model"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/plugin"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/preset"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/contextproc"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolrouter"
 )
@@ -32,8 +35,8 @@ func New(deps Dependencies) (TurnRunner, error) {
 	if deps.ToolTimeout == 0 {
 		deps.ToolTimeout = 30 * time.Second
 	}
-	if deps.ToolTimeout < 0 || deps.MaxOutputTokens < 0 {
-		return nil, errors.New("invalid turn limits")
+	if err := check.NonNegative(errors.New("invalid turn limits"), int64(deps.ToolTimeout), deps.MaxOutputTokens); err != nil {
+		return nil, err
 	}
 	if deps.MaxOutputTokens == 0 {
 		deps.MaxOutputTokens = 1024
@@ -83,6 +86,8 @@ type execution struct {
 	decisions        []kernel.ApprovalDecision
 	slots            []toolSlot
 	resumeRef        kernel.CheckpointRef
+	actions          preset.ActionSpace
+	serial           bool
 }
 
 func (r *runner) execution(ctx *kernel.RunContext, state storage.StateView, history ephemeral.HistorySnapshot, limit int64, async *AsyncQueue) (*execution, error) {
@@ -121,6 +126,8 @@ func (r *runner) execution(ctx *kernel.RunContext, state storage.StateView, hist
 			return nil, errors.New("invalid scoped router")
 		}
 	}
+	e.router = toolrouter.WithEnvironmentAccess(ctx, e.router)
+	e.actions = preset.Actions(ctx)
 	if service, ok := ctx.GetService(kernel.ServiceModelProvider); ok {
 		var valid bool
 		e.model, valid = service.(model.ModelProvider)
@@ -282,7 +289,7 @@ func (e *execution) loop() Result {
 		}
 		assemble := contextproc.AssembleRequest{Instructions: toolInstructions, State: e.state, History: e.history, LocalBuffer: e.buffer.Snapshot(), Tools: tools, MaxOutputTokens: e.r.deps.MaxOutputTokens}
 		assemble.Cache = &e.candidates
-		messages, err := e.processor.Prepare(e.ctx, assemble)
+		messages, err := e.preparePlugins(assemble)
 		if err != nil {
 			return e.abort(err)
 		}
@@ -292,24 +299,15 @@ func (e *execution) loop() Result {
 			return e.abort(hookError(hook, "thinking hook stopped the turn"))
 		}
 		if hook.Action == kernel.HookMutate {
-			var ok bool
-			request, ok = hook.Payload.(model.ChatRequest)
-			if !ok {
-				return e.abort(errors.New("thinking hook returned invalid payload"))
+			request, err = check.As[model.ChatRequest](hook.Payload, errors.New("thinking hook returned invalid payload"))
+			if err != nil {
+				return e.abort(err)
 			}
-			// 宿主可在此步收窄可见工具；后台分派必须遵守同一份可见目标清单。
-			e.tools = slices.DeleteFunc(slices.Clone(request.Tools), func(t kernel.ToolDefinition) bool { return t.Name == asyncTool })
-			i := slices.IndexFunc(request.Tools, func(t kernel.ToolDefinition) bool { return t.Name == asyncTool })
-			def, available := asyncDefinition(e.tools)
-			e.asyncOffered = e.asyncOffered && i >= 0 && available
-			if i >= 0 {
-				request.Tools = slices.Clone(request.Tools)
-				if e.asyncOffered {
-					request.Tools[i] = def
-				} else {
-					request.Tools = slices.Delete(request.Tools, i, i+1)
-				}
-			}
+		}
+		e.filterToolOffers(&request, hook.Action == kernel.HookMutate)
+		authorized := request.Tools
+		if e.actions != nil {
+			request.Tools = e.actions.Expose(copyutil.Clone(authorized))
 		}
 		request.RequireTool = true
 		for _, name := range []string{"core.finish", "core.fail", "core.notify"} {
@@ -322,7 +320,23 @@ func (e *execution) loop() Result {
 		if err != nil {
 			return e.abort(err)
 		}
+		if request.MaxOutputTokens < 1 || request.MaxOutputTokens > e.r.deps.MaxOutputTokens {
+			return e.abort(errors.New("model output limit exceeds host bounds"))
+		}
 		request.Messages = input.Messages
+		// Context assembly can perform I/O. Check again at model admission. Only
+		// removals are possible here, so the fitted request stays within budget.
+		offers := request.Tools
+		request.Tools = authorized
+		e.filterToolOffers(&request, false)
+		changed := len(authorized) != len(request.Tools)
+		authorized = request.Tools
+		if e.actions != nil {
+			request.Tools = offers
+			if changed {
+				request.Tools = e.actions.Expose(copyutil.Clone(authorized))
+			}
+		}
 		if err = e.ctx.Budget.ConsumeSteps(1); err != nil {
 			return e.abort(err)
 		}
@@ -371,6 +385,18 @@ func (e *execution) loop() Result {
 			}
 			seen[call.ID] = true
 		}
+		var actionErr error
+		e.serial = false
+		if e.actions != nil && len(message.ToolCalls) > 0 && response.FinishReason != "content_filter" && response.FinishReason != "length" {
+			var decoded []kernel.ToolCall
+			decoded, e.serial, actionErr = e.actions.Decode(copyutil.Clone(authorized), copyutil.Clone(message.ToolCalls))
+			if actionErr == nil {
+				actionErr = validateDecoded(authorized, decoded)
+			}
+			if actionErr == nil {
+				message.ToolCalls = decoded
+			}
+		}
 		message.Inference = record
 		e.buffer.Append(message)
 		e.pendingInference = nil
@@ -416,6 +442,8 @@ func (e *execution) loop() Result {
 			batchErr = fmt.Errorf("tool calls were not executed: output reached the %d-token limit; retry with shorter arguments", request.MaxOutputTokens)
 		case mixedTerminal:
 			batchErr = errors.New("batch not executed: call finish or fail alone")
+		case actionErr != nil:
+			batchErr = actionErr
 		}
 		if batchErr != nil {
 			for i := range e.slots {
@@ -438,6 +466,86 @@ func (e *execution) loop() Result {
 		}
 	}
 }
+
+func validateDecoded(tools []kernel.ToolDefinition, calls []kernel.ToolCall) error {
+	if len(calls) == 0 {
+		return errors.New("action space produced no calls")
+	}
+	seen := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if call.ID == "" || seen[call.ID] || !slices.ContainsFunc(tools, func(tool kernel.ToolDefinition) bool { return tool.Name == call.Name }) {
+			return errors.New("action space produced an unauthorized call")
+		}
+		seen[call.ID] = true
+	}
+	return nil
+}
+
+func (e *execution) preparePlugins(assemble contextproc.AssembleRequest) ([]kernel.Message, error) {
+	pipeline := plugin.From(e.ctx)
+	if len(pipeline.PreStep) == 0 {
+		return e.processor.Prepare(e.ctx, assemble)
+	}
+	var messages []kernel.Message
+	var projectionErr error
+	var projected bool
+	project := func() ([]kernel.Message, error) {
+		if !projected {
+			messages, projectionErr = e.processor.Prepare(e.ctx, assemble)
+			projected = true
+		}
+		return copyutil.Clone(messages), projectionErr
+	}
+	pinned := e.state.Selection().PinnedMessageIDs
+	draft := plugin.StepContext{Tools: assemble.Tools, Step: int(e.steps) + 1,
+		ProjectMessages: project,
+		Protected:       func(id string) bool { return slices.Contains(pinned, id) },
+		SearchMemory: func(query string, limit int) ([]plugin.Memory, error) {
+			if limit < 1 || limit > 20 {
+				return nil, errors.New("invalid plugin memory limit")
+			}
+			items, err := e.state.SearchMemory(e.ctx.StdCtx(), query, limit)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]plugin.Memory, 0, len(items))
+			for _, item := range items {
+				out = append(out, plugin.Memory{ID: item.ID, Content: item.Content})
+			}
+			return out, nil
+		},
+	}
+	return pipeline.Prepare(e.ctx, draft, func(next []kernel.Message) error {
+		if !projected {
+			if _, err := project(); err != nil {
+				return err
+			}
+		}
+		return contextproc.ValidateProjection(messages, next, pinned)
+	})
+}
+func (e *execution) filterToolOffers(request *model.ChatRequest, rewritten bool) {
+	offered := len(request.Tools)
+	request.Tools = toolrouter.FilterEnvironmentTools(e.ctx, request.Tools)
+	if !rewritten && len(request.Tools) == offered {
+		return
+	}
+	isAsync := func(t kernel.ToolDefinition) bool { return t.Name == asyncTool }
+	e.tools = slices.DeleteFunc(slices.Clone(request.Tools), isAsync)
+	i := slices.IndexFunc(request.Tools, isAsync)
+	definition, available := asyncDefinition(e.tools)
+	e.asyncOffered = e.asyncOffered && i >= 0 && available
+	if i < 0 {
+		return
+	}
+	request.Tools = slices.Clone(request.Tools)
+	if e.asyncOffered {
+		request.Tools[i] = definition
+	} else {
+		request.Tools = slices.Delete(request.Tools, i, i+1)
+	}
+}
+
 func hookError(result kernel.HookResult, fallback string) error {
 	if result.Err != nil {
 		return result.Err

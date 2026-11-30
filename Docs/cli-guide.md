@@ -14,7 +14,9 @@
 | --- | --- | --- | --- |
 | `--session` | `string` | `default` | 本地会话 ID，复用同一 ID 可加载历史记录。须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`（1–64 位，首位须为 ASCII 字母或数字）。不可与 `--acp` 同时显式指定 |
 | `--demo` | `bool` | `false` | 启用离线脚本模型，不发起付费 API 请求 |
-| `--acp` | `bool` | `false` | 以 ACP v1 stdio JSON-RPC 模式运行（不监听网络端口）。不可与 `--session` 或 `--interactive` 组合 |
+| `--acp` | `bool` | `false` | 直接选择 ACP v1 stdio。不可与 `--session`、`--interactive`、`--preset` 或非空的 YAML `host.gateways` 组合 |
+| `--assembly` | `string` | 空 | 读取 YAML，选择网关、存储及会话配方。见 [装配与网关](assembly-and-gateways.md) |
+| `--preset` | `string` | 空 | 为 CLI 或 TUI 会话指定 Preset。已有会话使用首次绑定的配方 |
 | `--interactive` | `bool` | `false` | 当 `stdin` 是管道或重定向文件时，强制按行与斜杠命令解析（终端 TTY 自动启用交互模式） |
 | `--env-file` | `string` | `.env` | 字面量 dotenv 文件路径；传入空字符串 `''` 禁用加载 |
 | `--data-dir` | `string` | `data` | SQLite 数据库与结果存档独占目录（不能为空） |
@@ -59,7 +61,7 @@
 | `/approve N` | 批准屏幕上显示的编号 `N` 对应的工具调用；编号单调递增，一旦提交或失效永不复用 |
 | `/reject N` | 拒绝编号 `N` 对应的工具调用（转为该调用的错误观测，不触发重跑） |
 | `/retry` | 仅当出现 `[commit_failed]` 时可用，重试保存原提交批次，不重跑模型或工具 |
-| `/history` | 读取 SQLite 中已落盘的最近 50 条事件并展示消息（每条正文与控制工具参数预览上限 2048 字符） |
+| `/history` | 读取当前存储中已提交的最近 50 条事件并展示消息（每条正文与控制工具参数预览上限 2048 字符） |
 | `/quit` | 退出交互循环，触发宿主有序关闭与资源回收 |
 | `Ctrl-D` (EOF) / `Ctrl-C` (`SIGINT`) / `SIGTERM` | 触发有序停机：停止读入、取消活跃任务、刷新待保存历史、关闭数据库与连接 |
 

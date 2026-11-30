@@ -12,6 +12,8 @@ import (
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/gateway"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/foundation/storage"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/kernel"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/plugin"
+	"github.com/Areedd/AgentCore-for-Environment/pkg/preset"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolout"
 	"github.com/Areedd/AgentCore-for-Environment/pkg/service/toolrouter"
 )
@@ -50,9 +52,16 @@ func (e *execution) act(inputTokens int64, decision *kernel.ApprovalDecision) er
 			if s.delegate != nil {
 				selected = matches(s.delegate.Suspension.Approvals, *decision)
 			}
-			if !selected {
+			if !selected && !(e.serial && s.pending == nil && s.delegate == nil) {
 				continue
 			}
+		}
+		if e.serial {
+			e.execute(s, invocation, decision)
+			if s.recordErr != nil || s.pending != nil || s.delegate != nil || e.ctx.StdCtx().Err() != nil {
+				return s.recordErr
+			}
+			continue
 		}
 		count++
 		go func() { e.execute(s, invocation, decision); finished <- s }()
@@ -117,7 +126,30 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 		return
 	}
 	call := s.call
+	if linker, ok := e.actions.(preset.ArgumentLinker); e.serial && ok && savedPending == nil && savedDelegate == nil {
+		var err error
+		call.Arguments, err = linker.LinkArguments(call.Arguments, func(index int) (string, bool) {
+			if index < 0 || index >= s.index {
+				return "", false
+			}
+			previous := e.slots[index].observation
+			if previous == nil || previous.IsError {
+				return "", false
+			}
+			return previous.Content, true
+		})
+		if err != nil {
+			e.fail(s, err)
+			return
+		}
+	}
 	if call.Name == asyncTool {
+		if savedPending != nil {
+			if _, err := e.router.Lookup(savedPending.Request.Name); err != nil {
+				e.fail(s, err)
+				return
+			}
+		}
 		definition, ok := asyncDefinition(e.tools)
 		if !ok || e.async == nil || !e.asyncOffered {
 			e.fail(s, toolrouter.ErrToolNotAllowed)
@@ -196,12 +228,22 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 		e.fail(s, errors.New("cannot change a delegated task during continuation"))
 		return
 	}
-	if hook.Action == kernel.HookSuspend || (savedPending != nil && !bytes.Equal(req.Arguments, savedPending.Request.Arguments)) {
+	pluginCall := plugin.ToolCall{Request: req, Definition: definition}
+	approval, err := plugin.From(ctx).Authorize(ctx, pluginCall, authorizations)
+	if err != nil {
+		e.fail(s, err)
+		return
+	}
+	if hook.Action == kernel.HookSuspend || approval != nil || (savedPending != nil && !bytes.Equal(req.Arguments, savedPending.Request.Arguments)) {
 		reason := "tool arguments changed after approval"
+		guardID := ""
 		if hook.Approval != nil {
 			reason = hook.Approval.Reason
+			guardID = hook.Approval.GuardID
+		} else if approval != nil {
+			reason, guardID = approval.Reason, approval.GuardID
 		}
-		s.pending = &storage.PendingCall{Index: s.index, Request: req, Approval: kernel.ApprovalPayload{CallID: req.CallID, ToolName: req.Name, Arguments: copyutil.Clone(req.Arguments), Reason: reason}}
+		s.pending = &storage.PendingCall{Index: s.index, Request: req, Approval: kernel.ApprovalPayload{CallID: req.CallID, ToolName: req.Name, Arguments: copyutil.Clone(req.Arguments), Reason: reason, GuardID: guardID}}
 		s.pending.Authorizations = authorizations
 		s.pending.Continuation = copyutil.Clone(savedDelegate)
 		if savedDelegate != nil {
@@ -214,12 +256,16 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 		e.fail(s, cause)
 		return
 	}
+	if err := ctx.Provide(postToolRequest, req); err != nil {
+		e.fail(s, err)
+		return
+	}
 	s.pending = nil
 	s.delegate = nil
 	s.started = true
 	e.publishTool(*s, "in_progress")
 	if s.call.Name == asyncTool {
-		id, err := e.async.start(ctx, e.router, e.r.deps.Output, req, e.r.deps.ToolTimeout, e.r.deps.Stream)
+		id, err := e.async.start(ctx, e.router, e.r.deps.Output, pluginCall, int(e.steps), e.r.deps.ToolTimeout, e.r.deps.Stream)
 		if err != nil {
 			e.fail(s, err)
 			return
@@ -252,6 +298,11 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 		return
 	}
 	observation = checkedObservation(ctx.RunHooks(kernel.HookAfterToolCall, observation), e.r.deps.Output, req, observation)
+	observation, err = applyPostPlugins(ctx, pluginCall, int(e.steps), e.r.deps.Output, observation)
+	if err != nil {
+		e.fail(s, err)
+		return
+	}
 	s.observation = &observation
 	if !observation.IsError {
 		if req.Name == "core.notify" {
@@ -267,6 +318,12 @@ func (e *execution) execute(s *toolSlot, invocation toolrouter.Invocation, decis
 			s.mutations[i].CallID = s.call.ID
 		}
 	}
+}
+
+func applyPostPlugins(scope *kernel.RunContext, call plugin.ToolCall, step int, output toolout.Processor, observation kernel.ToolObservation) (kernel.ToolObservation, error) {
+	return plugin.From(scope).Process(scope, call, step, observation, func(content string) (string, bool) {
+		return toolout.LimitPluginOutput(output, content)
+	})
 }
 
 func checkedObservation(after kernel.HookResult, output toolout.Processor, req kernel.ToolCallRequest, observation kernel.ToolObservation) kernel.ToolObservation {

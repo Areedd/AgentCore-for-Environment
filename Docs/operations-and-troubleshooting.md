@@ -16,7 +16,10 @@
 | `events` | `(session_id, seq)` | 只追加正式会话历史日志，字段：`session_id`、`seq`、`turn_id`、`kind`、`payload_json`、`created_at` |
 | `checkpoints` | `ref` | 进程内高危审批挂起快照（`status` 为 `SUSPENDED` 或 `consumed`，`Consume` 原子防重放） |
 | `tool_progress` | `(session_id, agent_id, message_id)` | 模型响应恢复增量（`position >= 0`）与待投递的后台异步工具结果（`position = -1`），索引 `tool_progress_turn(session_id, turn_id)` |
-| `inference_log` | `(session_id, agent_id, message_id)` | 逐次模型推理指标日志（`metrics_json`），与响应恢复记录同事务写入，覆盖主 Agent 与子 Agent |
+| `inference_log` | `(session_id, agent_id, message_id)` | 逐次模型推理指标，与响应恢复记录同事务写入 |
+| `session_assemblies` | `session_id` | 会话首次装配的 Preset 名称及版本指纹 |
+| `environment_revocations` | `(session_id, environment)` | 需要跨进程保留的会话级环境撤销 |
+| `plugin_events` | `seq` | 按会话查询的追加审计，记录插件、阶段、步骤、调用及改写前后摘要 |
 
 ### `events.kind` 事件类型枚举
 
@@ -176,3 +179,7 @@ LIMIT 20;
   2. stdio MCP 的 `command` 是否在传入 `PATH` 中可执行，且未依赖宿主的模型密钥变量。
   3. HTTP MCP 的 URL 是否为 `http`/`https`、无重定向、且 `headers` 未覆盖 `Content-Type`/`Accept`/`Host` 等协议保留头。
   4. MCP 服务是否支持 Streamable HTTP（不支持旧式 `sse`），且在 30 秒准备超时内完成 `initialize` 与 `tools/list`。
+
+### 会话 Preset 冲突
+
+遇到 `session preset does not match persisted assembly` 时，检查显式选择的配方，以及部署的版本与内容是否匹配原记录。恢复原配方可继续该会话，选择新会话 ID 可采用新配方。默认 Preset 的变化只影响尚未绑定的会话。 [装配与网关](assembly-and-gateways.md)

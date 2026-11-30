@@ -40,9 +40,17 @@ go build -o agentcore ./cmd/agent
 go run ./cmd/agent --demo --env-file '' --session demo
 ```
 
+### 从 YAML 选择 PTC
+
+```sh
+printf 'hello\n' | go run ./cmd/agent --demo --env-file '' --assembly configs/assembly.yaml --preset ptc --session ptc-demo
+```
+
+示例使用独立的会话 ID。YAML 示例中的 `standard`、`minimal-bench` 和 `ptc` 有不同工具视图和策略。 [装配与网关](assembly-and-gateways.md)
+
 ### 演示环境内置工具
 
-默认宿主无论是否开启 `--demo`，都会注册 `demo` 环境（命名空间 `demo.*`）：
+默认宿主会注册 `demo` 环境。显式列出环境的 Preset 需包含 `demo`，才能暴露下面的演示工具。
 
 | 工具名 | 风险等级 | 参数 Schema | 行为说明 |
 | --- | --- | --- | --- |
@@ -144,7 +152,18 @@ go run ./cmd/agent \
 
 默认数据目录为当前工作目录下的 `data/`（可通过 `--data-dir` 修改），目录权限 `0700`，包含：
 
-- `data/sessions.db`：SQLite 数据库，保存会话状态、正式事件日志、检查点、模型响应恢复记录与推理指标日志。
+- `data/sessions.db`：SQLite 数据库，保存会话状态、事件、检查点、推理记录、会话配方、持久授权撤销和插件审计。
 - `data/results/`：不可变工具结果本地文件存档，每个对象以 32 位十六进制 ID 目录存放 `meta.json` 与 `body`。启动时自动清理残留的 `.pending-*` 未完成临时目录。
 
 > **重要限制**：同一 `--data-dir` 必须由单个宿主进程独占，不支持多进程同时读写同一数据目录。多实例运行时请分别指定不同的 `--data-dir`。
+
+## 6. 真实模型冒烟测试
+
+此测试会调用 DMXAPI。先把密钥写入本地 dotenv 文件，再显式传入文件路径。
+
+```sh
+AGENT_LIVE_TEST=1 AGENT_LIVE_ENV_FILE=/path/to/model.env \
+  go test ./internal/host -run '^TestDMXAPILiveSmoke$' -count=1
+```
+
+默认回归测试无需真实模型服务。

@@ -42,6 +42,7 @@ func MatchesApproval(cp storage.Checkpoint, d kernel.ApprovalDecision) bool {
 func (e *execution) suspend() Result {
 	m := e.ctx.Metadata()
 	cp := storage.Checkpoint{Ref: kernel.CheckpointRef{ID: newID(), SessionID: m.SessionID, TurnID: m.TurnID, AgentID: m.AgentID, Step: int(e.steps)}, MaxSteps: e.limit, ToolNames: toolNames(e.tools), WritableCoreTools: copyutil.Clone(e.grants), BaseStateRevision: e.base.BaseRevision(), PendingMutations: e.buffer.PendingMutations(), LocalTranscript: e.buffer.Snapshot(), Budget: e.ctx.Budget.Snapshot(), Usage: e.usage, Status: storage.CheckpointSuspended, CreatedAt: time.Now(), Decisions: copyutil.Clone(e.decisions)}
+	cp.Serial = e.serial
 	var local []kernel.ApprovalPayload
 	for _, s := range e.slots {
 		switch {
@@ -53,6 +54,8 @@ func (e *execution) suspend() Result {
 			cp.Approvals = append(cp.Approvals, s.delegate.Suspension.Approvals...)
 		case s.observation != nil:
 			cp.CompletedResults = append(cp.CompletedResults, storage.CompletedResult{MessageID: s.messageID, Index: s.index, Observation: *s.observation, Mutations: copyutil.Clone(s.mutations)})
+		case e.serial && !s.started:
+			cp.Unstarted = append(cp.Unstarted, s.index)
 		default:
 			return e.abort(errors.New("unresolved checkpoint slot"))
 		}
@@ -121,6 +124,30 @@ func checkpointSlots(cp storage.Checkpoint) ([]toolSlot, error) {
 			slots[p.Index].messageID = p.MessageID
 		}
 	}
+	if cp.Serial {
+		if len(cp.PendingCalls)+len(cp.PendingDelegates) != 1 {
+			return nil, storage.ErrCheckpointState
+		}
+		pendingIndex := 0
+		if len(cp.PendingCalls) == 1 {
+			pendingIndex = cp.PendingCalls[0].Index
+		} else {
+			pendingIndex = cp.PendingDelegates[0].Index
+		}
+		if len(cp.Unstarted) != len(slots)-pendingIndex-1 {
+			return nil, storage.ErrCheckpointState
+		}
+		for i, index := range cp.Unstarted {
+			if index != pendingIndex+i+1 {
+				return nil, storage.ErrCheckpointState
+			}
+		}
+	}
+	for _, index := range cp.Unstarted {
+		if !cp.Serial || index < 0 || index >= len(slots) || !valid(index, slots[index].call.ID) {
+			return nil, storage.ErrCheckpointState
+		}
+	}
 	if len(used) != len(slots) {
 		return nil, storage.ErrCheckpointState
 	}
@@ -149,6 +176,7 @@ func (r *runner) Resume(ctx *kernel.RunContext, req ResumeRequest) (result Resul
 	e.steps = int64(cp.Ref.Step)
 	e.usage = cp.Usage
 	e.resumeRef = cp.Ref
+	e.serial = cp.Serial
 	e.decisions = append(cp.Decisions, req.Decision)
 	e.router, err = e.router.Restrict(cp.ToolNames)
 	if err != nil {

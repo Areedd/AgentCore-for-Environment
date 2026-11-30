@@ -19,7 +19,11 @@ import (
 )
 
 type sessionBinding struct {
+	taken     bool
 	router    toolrouter.ToolRouter
+	raw       toolrouter.Registry
+	clients   []*mcpclient.Client
+	preset    string
 	processor contextproc.Processor
 	cwd       string
 }
@@ -27,12 +31,24 @@ type sessionBinding struct {
 func (a *App) configureSession(scope *kernel.RunContext) error {
 	a.bindingsMu.Lock()
 	binding, ok := a.bindings[scope.Metadata().SessionID]
+	if ok && !binding.taken {
+		a.bindings[scope.Metadata().SessionID] = sessionBinding{taken: true}
+	}
 	a.bindingsMu.Unlock()
+	if binding.taken {
+		return errors.New("ACP session binding already consumed")
+	}
+	for _, client := range binding.clients {
+		scope.Effect(func() { _ = client.Close() })
+	}
 	if err := localshell.Bind(scope, binding.cwd); err != nil {
 		return err
 	}
 	if !ok {
 		return nil
+	}
+	if err := scope.Provide(acpBindingService, binding); err != nil {
+		return err
 	}
 	if err := scope.Provide(kernel.ServiceToolRouter, binding.router); err != nil {
 		return err
@@ -57,6 +73,11 @@ func (a *App) PrepareACPSession(ctx context.Context, id string, req acp.NewSessi
 	}
 	if len(req.MCPServers) > 16 {
 		return errors.New("too many MCP servers")
+	}
+	if req.Preset != "" {
+		if _, err := a.catalog.Recipe(req.Preset); err != nil {
+			return err
+		}
 	}
 	router := a.router.Fork()
 	var clients []*mcpclient.Client
@@ -84,7 +105,16 @@ func (a *App) PrepareACPSession(ctx context.Context, id string, req acp.NewSessi
 	}
 	var effective toolrouter.ToolRouter = router
 	if a.options.AllowedTools != nil {
-		effective, err = router.Restrict(a.options.AllowedTools)
+		allowed := a.options.AllowedTools
+		if a.options.Assembly != nil {
+			allowed = nil
+			for _, name := range a.options.AllowedTools {
+				if _, err := router.Lookup(name); err == nil {
+					allowed = append(allowed, name)
+				}
+			}
+		}
+		effective, err = router.Restrict(allowed)
 		if err != nil {
 			return err
 		}
@@ -110,16 +140,16 @@ func (a *App) PrepareACPSession(ctx context.Context, id string, req acp.NewSessi
 	if len(a.bindings) >= a.options.MaxSessions {
 		return gateway.ErrSessionLimit
 	}
-	a.bindings[id] = sessionBinding{router: effective, processor: processor, cwd: req.Cwd}
-	for _, client := range clients {
-		a.connections = append(a.connections, client)
-	}
+	a.bindings[id] = sessionBinding{router: effective, raw: router, clients: clients, preset: req.Preset, processor: processor, cwd: req.Cwd}
 	return nil
 }
 func (a *App) closeConnections() {
 	a.bindingsMu.Lock()
-	clients := a.connections
-	a.connections = nil
+	var clients []*mcpclient.Client
+	for id, binding := range a.bindings {
+		clients = append(clients, binding.clients...)
+		delete(a.bindings, id)
+	}
 	a.bindingsMu.Unlock()
 	var wg sync.WaitGroup
 	for _, c := range clients {

@@ -1,0 +1,29 @@
+host:
+  gateways: [cli]
+  storage: sqlite
+
+default_preset: standard
+presets:
+  standard:
+    version: "1"
+    action_space: standard
+    pre_step: [event-projector, memory-retriever, basic-compaction]
+    tool_guards: [budget-guard, sandbox-policy-guard]
+    post_tool: [large-artifact-spiller, telemetry]
+    environments: [env0, demo, local-shell, workspace-fs]
+  minimal-bench:
+    version: "1"
+    action_space: minimal
+    pre_step: [event-projector]
+    tool_guards: [budget-guard]
+    post_tool: [large-artifact-spiller]
+    environments: [env0, local-shell]
+    env0_tools: []
+    env0_write_tools: []
+  ptc:
+    version: "1"
+    action_space: ptc
+    pre_step: [event-projector]
+    tool_guards: [budget-guard]
+    post_tool: [large-artifact-spiller]
+    environments: [env0, demo, local-shell, workspace-fs]

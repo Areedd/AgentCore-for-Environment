@@ -17,11 +17,14 @@ type memorySession struct {
 	events []Event
 }
 type MemoryStore struct {
-	mu          sync.RWMutex
-	sessions    map[string]memorySession
-	progress    map[string][]ToolProgress
-	checkpoints map[kernel.CheckpointRef]Checkpoint
-	defs        *settingsDef
+	mu           sync.RWMutex
+	sessions     map[string]memorySession
+	progress     map[string][]ToolProgress
+	checkpoints  map[kernel.CheckpointRef]Checkpoint
+	revocations  map[string][]string
+	assemblies   map[string]AssemblyRef
+	pluginEvents map[string][]PluginEvent
+	defs         *settingsDef
 }
 
 func NewMemoryStore(opts StoreOptions) (*MemoryStore, error) {
@@ -29,7 +32,7 @@ func NewMemoryStore(opts StoreOptions) (*MemoryStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MemoryStore{sessions: map[string]memorySession{}, progress: map[string][]ToolProgress{}, checkpoints: map[kernel.CheckpointRef]Checkpoint{}, defs: d}, nil
+	return &MemoryStore{sessions: map[string]memorySession{}, progress: map[string][]ToolProgress{}, checkpoints: map[kernel.CheckpointRef]Checkpoint{}, revocations: map[string][]string{}, assemblies: map[string]AssemblyRef{}, pluginEvents: map[string][]PluginEvent{}, defs: d}, nil
 }
 func (s *MemoryStore) get(id string) memorySession {
 	v, ok := s.sessions[id]

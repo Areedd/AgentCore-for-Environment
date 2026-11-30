@@ -50,6 +50,9 @@ func (p *processor) manageContext(scope *kernel.RunContext, req AssembleRequest,
 
 // 模型请求必须保留系统指令及固定消息，并完整保留每组工具调用和返回的协议顺序。
 func validateContext(original, messages []kernel.Message, pinned []string) error {
+	if len(original) == 0 {
+		return errors.New("missing original system prompt")
+	}
 	if len(messages) == 0 || !reflect.DeepEqual(original[0], messages[0]) {
 		return errors.New("required system prompt changed")
 	}
@@ -90,4 +93,9 @@ func validateContext(original, messages []kernel.Message, pinned []string) error
 		}
 	}
 	return nil
+}
+
+// ValidateProjection applies the fixed message protocol to a plugin projection.
+func ValidateProjection(original, messages []kernel.Message, pinned []string) error {
+	return validateContext(original, messages, pinned)
 }

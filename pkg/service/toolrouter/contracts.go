@@ -73,6 +73,8 @@ type Registry interface {
 	ToolRouter
 	// Fork 复制注册表，之后新增的注册相互隔离。已有客户端仍然共享，由宿主负责其生命周期。
 	Fork() Registry
+	// ForkCore copies only the reserved control-plane routes.
+	ForkCore() Registry
 	RegisterEnvironment(ctx context.Context, client EnvironmentClient) error
 	RegisterCore(ctx context.Context, client EnvironmentClient) error
 }

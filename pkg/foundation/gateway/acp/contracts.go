@@ -26,6 +26,7 @@ type MCPServer struct {
 type NewSessionRequest struct {
 	Cwd        string      `json:"cwd"`
 	MCPServers []MCPServer `json:"mcpServers"`
+	Preset     string      `json:"preset,omitempty"`
 }
 
 type Options struct {
